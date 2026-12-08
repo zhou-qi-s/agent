@@ -12,12 +12,28 @@ def get_ip():
     """获取本地IP地址（优化版本，避免返回127.0.0.1）"""
     global ip
     if not ip:
-        ip = get_local_ip()
+        # server.advertise_ip 优先：纳管本机时固定上报 127.0.0.1，
+        # 保证注册、心跳、任务上报用的是同一个地址
+        cfg_ip = ""
+        try:
+            from utils.config_loader import load_config
+            cfg_ip = ((load_config().get("server") or {}).get("advertise_ip") or "").strip()
+        except Exception:
+            cfg_ip = ""
+        ip = cfg_ip or get_local_ip()
     return ip
 
 
 def get_local_ip():
     """获取本地非回环地址的IP（主要函数，跨平台优化）"""
+    # server.advertise_ip 优先：纳管本机时固定 127.0.0.1，注册/心跳/上报保持一致
+    try:
+        from utils.config_loader import load_config
+        cfg_ip = ((load_config().get("server") or {}).get("advertise_ip") or "").strip()
+        if cfg_ip:
+            return cfg_ip
+    except Exception:
+        pass
     try:
         import platform
         system = platform.system()

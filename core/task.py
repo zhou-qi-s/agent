@@ -63,6 +63,11 @@ from core.task_utils.upgrade import upgrade_task
 from core.task_utils.containerStart import container_start_task
 from core.task_utils.containerStop import container_stop_task
 from core.task_utils.containerRestart import container_restart_task
+from core.task_utils.log_source import (
+    log_source_upsert_task,
+    log_source_delete_task,
+    log_source_status_task,
+)
 
 
 # =============================================================================
@@ -269,6 +274,9 @@ TASK_HANDLERS = {
     "container_start": container_start_task,
     "container_stop": container_stop_task,
     "container_restart": container_restart_task,
+    "log_source_upsert": log_source_upsert_task,
+    "log_source_delete": log_source_delete_task,
+    "log_source_status": log_source_status_task,
     "kill_script": kill_script_task,
 }
 

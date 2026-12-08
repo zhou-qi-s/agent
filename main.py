@@ -9,9 +9,11 @@ from utils.logger import logger
 logger.info("=== Agent 启动 ===")
 
 import json
+import signal
 import threading
 import time
 import traceback
+import atexit
 
 from core.heartbeat import heartbeat_loop
 from core.host_resource import host_resource_loop
@@ -26,6 +28,10 @@ from core.nacos.k8s_nacos_register import k8s_nacos_register_loop
 from core.nacos.k8s_nacos_heartbeat import k8s_nacos_heartbeat_loop
 from utils.redis_client import init_redis
 
+
+def _shutdown_signal(signum, frame):
+    logger.info(f"收到退出信号 {signum}，正在退出...")
+    raise SystemExit(0)
 
 
 def start_api_in_thread():
@@ -137,6 +143,8 @@ def _acquire_singleton_lock() -> bool:
 
 def main():
     try:
+        signal.signal(signal.SIGTERM, _shutdown_signal)
+        signal.signal(signal.SIGINT, _shutdown_signal)
         # ★ 单实例：抢不到锁直接退出，避免同一台机器被不同账号拉出多个 Agent
         _acquire_singleton_lock()
 
@@ -308,20 +316,25 @@ def main():
         node_alarm_thread = threading.Thread(target=_node_alarm_loop, name="NodeAlarm", daemon=True)
         node_alarm_thread.start()
 
-        # ========== Promtail 日志采集（启动时启动 promtail 采集本地日志推送到 Loki） ==========
+        # ========== Agent 内置 Loki 日志采集（替代 promtail） ==========
         _log_cfg = _cfg.get("log_collect", {})
-        if _log_cfg.get("enabled", False):
-            logger.info("启动 promtail 日志采集...")
+        _log_mode = str(_log_cfg.get("mode", "agent") or "agent").lower()
+        if _log_cfg.get("enabled", False) and _log_mode == "promtail":
+            # 回滚兼容：显式配置 mode=promtail 时才启动旧采集器
+            logger.info("启动 promtail 日志采集（兼容模式）...")
             from core.promtail import start_promtail, promtail_loop
             if start_promtail():
                 logger.info("promtail 启动成功")
             else:
                 logger.warning("promtail 启动失败，守护线程将自动重试")
-            # 守护线程：定期检查 promtail 存活，异常时自动重启
             promtail_thread = threading.Thread(
                 target=promtail_loop, kwargs={"interval": 30}, name="PromtailGuard", daemon=True
             )
             promtail_thread.start()
+        elif _log_cfg.get("enabled", False):
+            from core.log_collect import start_log_collector, stop_log_collector
+            start_log_collector()
+            atexit.register(stop_log_collector)
 
         # ========== K8s 容器告警检测（CONTAINER 使用） ==========
         def _k8s_alarm_loop():
@@ -346,8 +359,10 @@ def main():
         def _start_process_monitor_services():
             """启动进程上报、Nacos 注册/心跳、进程资源告警线程"""
             def _process_report_loop():
-                """每 10 秒采集进程信息并上传到 Redis"""
-                _report_interval = 10
+                """按配置周期采集进程信息并上传到 Redis"""
+                _agent_cfg = _cfg.get('agent', {}) or {}
+                _process_cfg = _agent_cfg.get('process', {}) or {}
+                _report_interval = max(1, int(_process_cfg.get('upload', _cfg.get('upload_interval', 10)) or 10))
                 while True:
                     t0 = time.time()
                     try:
@@ -613,6 +628,13 @@ def main():
 
     except Exception as e:
         logger.error(f"Agent 系统启动失败: {e}", exc_info=True)
+
+    finally:
+        try:
+            from core.log_collect import stop_log_collector
+            stop_log_collector()
+        except Exception:
+            pass
 
 
 

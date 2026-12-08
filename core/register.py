@@ -32,20 +32,23 @@ def register_agent():
     username = getpass.getuser()
     hostname = socket.gethostname()
 
-    # 使用改进的IP获取方法
-    ip = get_ip()
-    if ip == '127.0.0.1':
-        logger.warning(f"获取到的IP地址是回环地址: {ip}")
-        # 尝试获取所有IP地址
-        from utils.util import get_all_ips
-        all_ips = get_all_ips()
-        if all_ips:
-            logger.info(f"所有网络接口IP: {all_ips}")
-            # 选择第一个非回环地址
-            for ip_info in all_ips:
-                if not ip_info['ip'].startswith('127.'):
-                    ip = ip_info['ip']
-                    break
+    # 使用改进的IP获取方法；若配置了 server.advertise_ip 则直接使用
+    # （纳管本机时固定 127.0.0.1，避免上报成物理网卡 IP 导致与纳管记录对不上）
+    ip = (server.get('advertise_ip') or '').strip()
+    if not ip:
+        ip = get_ip()
+        if ip == '127.0.0.1':
+            logger.warning(f"获取到的IP地址是回环地址: {ip}")
+            # 尝试获取所有IP地址
+            from utils.util import get_all_ips
+            all_ips = get_all_ips()
+            if all_ips:
+                logger.info(f"所有网络接口IP: {all_ips}")
+                # 选择第一个非回环地址
+                for ip_info in all_ips:
+                    if not ip_info['ip'].startswith('127.'):
+                        ip = ip_info['ip']
+                        break
     
     agent_id = str(uuid.uuid4())
 

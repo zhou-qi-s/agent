@@ -351,6 +351,41 @@ def _get_listening_ports(pid: int):
 # 主入口
 # =============================================================================
 
+def _guess_sole_installed_app():
+    """运行区只有一个已安装应用时，用它兜底。
+
+    平台侧 startTask 依赖软件仓库返回的应用名/版本；仓库不可用时下发的是空参数，
+    表现为点“启动”必然失败。这里在参数缺失且该节点只装了一个应用时按目录兜底，
+    避免按钮完全不可用；装了多个应用时不猜，仍按“参数缺失”报错。
+    """
+    try:
+        if not _APPS_BASE or not os.path.isdir(_APPS_BASE):
+            return None
+        skip = {"node", "plugin", "displayConsole", "download", "apps", "tools"}
+        names = []
+        for name in os.listdir(_APPS_BASE):
+            path = os.path.join(_APPS_BASE, name)
+            if name in skip or not os.path.isdir(path):
+                continue
+            if os.path.isdir(os.path.join(path, "bin")) or os.path.isdir(os.path.join(path, "current")):
+                names.append(name)
+        if len(names) != 1:
+            return None
+        name = names[0]
+        version = ""
+        current = os.path.join(_APPS_BASE, name, "current")
+        if os.path.exists(current):
+            version = os.path.basename(os.path.realpath(current))
+        if not version:
+            versions = list_cache_versions(name) or []
+            version = versions[0] if versions else ""
+        if not version:
+            return None
+        return name, version
+    except Exception:
+        return None
+
+
 def start_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -> Dict[str, Any]:
     """
     启动服务任务 — 从运行区的 bin/ 目录读取启动脚本并执行。
@@ -376,6 +411,16 @@ def start_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -
     task_id = str(parameters.get("task_id", "") or "").strip()
     service_name = str(parameters.get("service_name", "") or "").strip()
     version = str(parameters.get("version", "") or "").strip()
+
+    # 平台未携带应用信息（软件仓库不可用时 startTask 参数为空）→ 运行区唯一应用兜底
+    if not service_name or not version:
+        guessed = _guess_sole_installed_app()
+        if guessed:
+            service_name = service_name or guessed[0]
+            version = version or guessed[1]
+            logging.warning(
+                "[start_task] 任务未携带 service_name/version，按运行区唯一应用兜底: %s %s",
+                service_name, version)
 
     # ── 参数校验 ──
     if not task_id:

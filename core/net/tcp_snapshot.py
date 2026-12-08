@@ -174,8 +174,8 @@ def tcp_snapshot_loop(interval=None):
     cfg = (load_config() or {}).get("agent") or {}
     tcp_cfg = cfg.get("tcp_collect") or {}
     sec = int(interval or tcp_cfg.get("interval") or DEFAULT_INTERVAL)
-    if sec < 5:
-        sec = 5
+    if sec < 1:
+        sec = 1
     logger.info("[TCP-SNAPSHOT] 启动，每 %s 秒采集上报一次", sec)
     while True:
         try:

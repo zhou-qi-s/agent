@@ -20,11 +20,16 @@ import time
 
 from utils.logger import logger
 from utils.redis_store import redisUtils
+from utils.config_loader import load_config
 
 # 资源数据在 Redis 里的存活时间（秒）：比采集间隔宽裕，容忍偶发采集失败
 METRICS_TTL = 60
-# 采集间隔（秒）
-COLLECT_INTERVAL = 10
+# 采集间隔（秒），兼容旧包缺少 host_resource 配置
+try:
+    _agent_config = load_config().get('agent', {}) or {}
+    COLLECT_INTERVAL = max(1, int(_agent_config.get('host_resource', {}).get('interval', _agent_config.get('host_resource_interval', 10))))
+except Exception:
+    COLLECT_INTERVAL = 10
 
 # 最近一次采集结果（心跳负载复用它，避免重复采集）
 _cached_host_info = None

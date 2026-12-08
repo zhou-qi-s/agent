@@ -222,15 +222,14 @@ def read_app_meta(extract_dir: str) -> Dict[str, str]:
 
 def write_app_id(version_dir: str, app_id) -> bool:
     """
-    下载成功后，把平台的应用记录 ID 写进包内 config/app.yaml（键名 appId）。
+    下载成功后，把平台下发的仓库版本软件 ID 写进包内 config/app.yaml。
 
-    用途：让节点本地每个「版本目录」都能对应回平台的应用记录
-    （平台侧任务参数由 applicationId 而来），便于回滚/版本列表等场景
-    直接从节点侧拿到应用 ID，而不必依赖实例当时绑定的版本。
+    为兼容老 Agent/平台，同时保留旧键 appId；新键 softwareId 明确表示
+    「外部软件仓库中某个具体版本」的 ID，不是应用主表 ID。
 
     参数:
         version_dir: 归位后的版本目录 {download}[/sub_dir]/{name}/{version}
-        app_id:      平台应用记录 ID（可为 str/int，空值则跳过）
+        app_id:      仓库 softwareId（可为 str/int，空值则跳过）
 
     返回:
         bool: 写入成功 True；无 app_id 或写失败 False（失败只告警，不影响下载结果）
@@ -251,6 +250,7 @@ def write_app_id(version_dir: str, app_id) -> bool:
             if not isinstance(meta, dict):
                 meta = {}
         meta["appId"] = app_id
+        meta["softwareId"] = app_id
         os.makedirs(os.path.dirname(meta_path), exist_ok=True)
         with open(meta_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(meta, f, allow_unicode=True, sort_keys=False,

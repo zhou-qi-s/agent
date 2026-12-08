@@ -49,10 +49,10 @@ class ClearCacheRequest(BaseModel):
 
 def _read_app_id(version_dir: str) -> str:
     """
-    读取「版本目录」下 config/app.yaml 的 appId（平台应用记录 ID）。
+    读取「版本目录」下 config/app.yaml 中的仓库版本 softwareId。
 
-    下载成功时 Agent 会把平台下发的 appId 写进这里（见 download.write_app_id），
-    因此老版本目录可能读不到，此时返回空串，由平台侧按「应用名 + 版本号」兜底查询。
+    新版本 Agent 写入 softwareId；老版本目录只有兼容键 appId，继续读取。
+    两者都读不到时返回空串，由平台侧按「应用名 + 版本号」兜底查询。
     """
     meta_path = os.path.join(version_dir, _META_DIR, _META_FILE)
     try:
@@ -62,9 +62,9 @@ def _read_app_id(version_dir: str) -> str:
             meta = yaml.safe_load(f) or {}
         if not isinstance(meta, dict):
             return ""
-        return str(meta.get("appId", "") or "").strip()
+        return str(meta.get("softwareId") or meta.get("appId") or "").strip()
     except Exception as e:
-        logging.warning("[版本列表] 读取 app.yaml 的 appId 失败: %s -> %s", meta_path, e)
+        logging.warning("[版本列表] 读取 app.yaml 的 softwareId/appId 失败: %s -> %s", meta_path, e)
         return ""
 
 
