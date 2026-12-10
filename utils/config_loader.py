@@ -81,32 +81,13 @@ def load_config(config_path=None):
 
 
 # =============================================================================
-# 路径配置（缓存区 / 运行区）
+# 路径配置
 # =============================================================================
 #
-# 两个目录的职责划分：
-#
-#   server.download  缓存区：应用包下载、解压后的原始内容存放处。
-#                    结构 {download}/{service}/{version}/{app,bin,config}
-#                    可随时清理，用于重新下载。不生成 version / application.yml。
-#
-#   server.apps      运行区：install 阶段在此建立指向缓存区的软链接结构：
-#                        {apps}/{service}/
-#                        ├── current -> {download}/{service}/{version}   版本指针
-#                        ├── app     -> current/app                      软链接
-#                        ├── bin     -> current/bin
-#                        ├── config  -> current/config
-#                        ├── state/config.yaml                           运行状态
-#                        └── runtime/                                    运行态产物
-#                    切换版本只需重建 current 一条链接，其余共用。
-#
-#                    注意：运行区**刻意放在缓存区之外** —— 缓存目录可被随时清理，
-#                    若运行区在其内部，清缓存会误删正在运行的应用。
-#
-# 两个键都允许相对路径（相对 Agent 根目录），推荐使用绝对路径。
+# 运行区已取消：应用下载、安装、运行状态统一落在 server.download。
+# 旧代码中的 get_download_dir() 仅作为兼容入口，直接返回下载区，不再产生独立 apps 目录。
 
 DEFAULT_DOWNLOAD_DIR = "/var/cache/agent/download"
-DEFAULT_APPS_DIR = "/var/cache/agent/apps"
 
 
 def _is_posix_abs(path: str) -> bool:
@@ -150,17 +131,6 @@ def get_download_dir() -> str:
     cfg = load_config()
     raw = cfg.get("server", {}).get("download", "")
     return _normalize_dir(raw) or DEFAULT_DOWNLOAD_DIR
-
-
-def get_apps_dir() -> str:
-    """
-    获取「运行区」根目录，对应 config.yaml 的 server.apps。
-
-    未配置时回退到 DEFAULT_APPS_DIR。
-    """
-    cfg = load_config()
-    raw = cfg.get("server", {}).get("apps", "")
-    return _normalize_dir(raw) or DEFAULT_APPS_DIR
 
 
 def get_runtime_base_dirs() -> list:

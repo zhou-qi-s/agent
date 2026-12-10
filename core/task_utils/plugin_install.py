@@ -44,12 +44,12 @@ from utils.app_path import (
     link_to_current,
     verify_links,
 )
-from utils.config_loader import load_config
+from utils.config_loader import get_download_dir, load_config
 
 # ── 全局配置 ──
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
+_APPS_BASE = get_download_dir()
 
 
 # ── 结果构建 ──

@@ -1,7 +1,7 @@
 """
 节点级别资源采集和告警模块
 
-- 节点资源采集（CPU/内存/IO），写入 {server.apps}/node/runtime/resources.txt
+- 节点资源采集（CPU/内存/IO），写入 {server.download}/node/runtime/resources.txt
   （改造后从「缓存区」移到「运行区」，与各应用服务的产物落点保持一致；
     缓存区可被清理，节点运行数据不应放在那里）
 - 节点告警检测，从 Redis alarm:node:{ip} 读取阈值并对比上报
@@ -31,24 +31,20 @@ from utils.logger import logger
 # 配置
 # =========================================================
 
-# 节点资源数据的伪服务名（在运行区下表现为一个虚拟服务目录）
+# 节点资源数据的虚拟目录名（落在下载区下）
 _NODE_SERVICE_NAME = "node"
 
 
-def _get_apps_base() -> str:
-    """
-    获取运行区根目录（config.yaml 的 server.apps）。
-
-    注意：原实现读的是顶层 `download.base` 键（与项目其它模块的
-    `server.download` 不一致），改造后统一从 server.apps 取。
-    """
+def _get_download_base() -> str:
+    """获取下载区根目录（config.yaml 的 server.download）。"""
     config = load_config()
-    return config.get("server", {}).get("apps", "/var/cache/agent/apps")
+    raw = str(config.get("server", {}).get("download", "") or "").strip()
+    return raw or "/var/cache/agent/download"
 
 
 def _get_node_dir() -> str:
-    """节点资源目录：{server.apps}/node/runtime"""
-    return os.path.join(_get_apps_base(), _NODE_SERVICE_NAME, "runtime")
+    """节点资源目录：{server.download}/node/runtime"""
+    return os.path.join(_get_download_base(), _NODE_SERVICE_NAME, "runtime")
 
 
 # =========================================================
@@ -84,7 +80,7 @@ def write_node_resources_file(node_dir: str, resources: Dict[str, Any]) -> None:
     将节点资源写入 resources.txt，格式与应用级一致。
 
     Args:
-        node_dir:  {server.apps}/node/runtime 目录路径
+        node_dir:  {server.download}/node/runtime 目录路径
         resources: collect_node_resources() 的返回值
     """
     os.makedirs(node_dir, exist_ok=True)

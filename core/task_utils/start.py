@@ -17,7 +17,7 @@ from core.task_utils.install_script import (
     prepare_script_execution,
     write_process_names,
 )
-from utils.config_loader import load_config
+from utils.config_loader import get_download_dir, load_config
 from utils.app_path import (
     find_cache_version_dir,
     is_process_alive,
@@ -31,7 +31,7 @@ from utils.app_path import (
 # ── 全局配置 ──
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
+_APPS_BASE = get_download_dir()
 
 # 启动后等待确认进程存活的秒数（避免"秒退"被误判为启动成功）
 START_CONFIRM_WAIT = 60

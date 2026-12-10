@@ -33,12 +33,12 @@ from utils.app_path import (
     get_process_names,
     wait_process_alive,
 )
-from utils.config_loader import load_config
+from utils.config_loader import get_download_dir, load_config
 
 # ── 全局配置 ──
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
+_APPS_BASE = get_download_dir()
 
 # 本模块处理的应用类别（决定路径中的分层目录）
 _SUB_DIR = SUB_DIR_PLUGIN

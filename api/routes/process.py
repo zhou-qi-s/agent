@@ -1,12 +1,8 @@
 """
 进程查询相关的 API 路由
 
-【改造说明】
-原实现从「下载区」读取 version 文件与 {version}/runtime/pid。
-缓存区/运行区分离后：
-    · 版本号 → 运行区 {apps}/{service_name}/state/config.yaml 的 version 字段
-    · 进程号 → 同一状态文件的 pids 数组
-    · runtime 目录 → {apps}/{service_name}/runtime/
+运行区已取消。版本号来自 SQLite/下载区元数据，
+进程按 app.yaml 声明的进程名全机匹配。
 """
 import logging
 import os
@@ -21,13 +17,8 @@ from fastapi import APIRouter, HTTPException, Query
 
 from core.process.process_info import _process_exists
 from utils.app_path import (
-    SUB_DIR_PLUGIN,
     SUB_DIR_XKT,
     resolve_sub_dir,
-    read_state,
-    read_state_pids,
-    get_state_file,
-    find_apps_component_dir,
 )
 from utils.config_loader import load_config
 from utils.util import get_ip
@@ -36,10 +27,9 @@ router = APIRouter()
 
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
 
-# 平台下发的 type → 应用类别层：1=普通/虚拟机（无分层）、3=显控台、4=插件
-_SUB_DIR_BY_TYPE = {3: SUB_DIR_XKT, 4: SUB_DIR_PLUGIN}
+# 平台下发的 type → 应用类别层：1=普通/虚拟机（无分层）、3=显控台
+_SUB_DIR_BY_TYPE = {3: SUB_DIR_XKT}
 
 # CPU 使用率不能按「每次请求新建 Process 后第一次 cpu_percent()」取：
 # psutil 第一次非阻塞采样固定返回 0.0，页面每 5 秒刷新时看到的永远是 0。
@@ -65,49 +55,6 @@ def _cpu_percent(pid: int, proc: psutil.Process) -> float:
     except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError):
         _CPU_BASELINE.pop(pid, None)
         return 0.0
-
-
-def _read_version(service_name: str, sub_dir: str = "") -> str:
-    """
-    读取服务当前版本号。
-
-    来源：运行区 {apps}[/{sub_dir}]/{service_name}/state/config.yaml 的 version 字段
-    """
-    state = read_state(service_name, sub_dir)
-    if not state:
-        raise HTTPException(
-            status_code=404,
-            detail=f"运行状态文件不存在: {get_state_file(service_name, sub_dir)}")
-
-    version = str(state.get("version", "") or "").strip()
-    if not version:
-        raise HTTPException(status_code=404, detail="运行状态中 version 字段为空")
-
-    return version
-
-
-def _read_pids(service_name: str, sub_dir: str = "") -> list:
-    """
-    读取服务的进程号列表。
-
-    来源：运行区 {apps}[/{sub_dir}]/{service_name}/state/config.yaml 的 pids 数组
-    """
-    return read_state_pids(service_name, sub_dir)
-
-
-def _read_allowed_names(service_name: str, sub_dir: str = "") -> list:
-    """
-    读取运行状态中的进程名列表（作为进程名白名单）。
-
-    来源：运行区 state/config.yaml 的 processes 数组
-    """
-    state = read_state(service_name, sub_dir)
-    if not state:
-        return []
-    names = state.get("processes", [])
-    if isinstance(names, str):
-        return [names]
-    return names if isinstance(names, list) else []
 
 
 def _safe(func, default=None):
@@ -294,8 +241,8 @@ async def query_process_by_service(
     返回:
         进程名、PID、是否存活、CPU、内存、IO、端口等信息
     """
-    if not _APPS_BASE and not _DOWNLOAD_BASE:
-        raise HTTPException(status_code=500, detail="config.yaml 中未配置 server.apps / server.download")
+    if not _DOWNLOAD_BASE:
+        raise HTTPException(status_code=500, detail="config.yaml 中未配置 server.download")
 
     # 先按平台下发的 type 判定类别层；type 与目录不符（或未下发）时自动探测，
     # 避免显控台/插件服务被误判成"运行区服务目录不存在"
@@ -360,68 +307,4 @@ async def query_process_by_service(
             "query_time": datetime.now().isoformat(),
         }
 
-    # ── 显控台 / 插件：仍按运行区 state 的 pid 查（各有自己的状态机制）──
-    base_path = os.path.join(_APPS_BASE, sub_dir) if sub_dir else _APPS_BASE
-    service_dir = os.path.join(base_path, service_name)
-    if not os.path.isdir(service_dir):
-        raise HTTPException(status_code=404, detail=f"运行区服务目录不存在: {service_dir}")
-
-    # 读取版本号（来自 state/config.yaml）
-    version = _read_version(service_name, sub_dir)
-
-    # runtime 目录（resources.txt 等运行态产物落点）
-    runtime_dir = os.path.join(service_dir, "runtime")
-    if not os.path.isdir(runtime_dir):
-        raise HTTPException(status_code=404, detail=f"runtime 目录不存在: {runtime_dir}")
-
-    # 读取 PID（来自 state/config.yaml 的 pids 数组）
-    pids = _read_pids(service_name, sub_dir)
-
-    # Step 1: 展开所有进程 PID（根 + 子进程），用于批量 IO 采样
-    all_pids = _collect_all_pids(pids)
-
-    # Step 2: 批量 IO 采样（只 sleep 一次 100ms，而不是每个进程 sleep）
-    io1_map, io2_map = _batch_io_sample(all_pids)
-
-    # Step 3: 构建进程树，传入批量 IO 结果
-    processes: list = []
-    seen_pids: set = set()
-
-    for pid in pids:
-        if pid not in seen_pids and _process_exists(pid):
-            seen_pids.add(pid)
-            tree = _get_process_tree(pid, io1_map, io2_map)
-            if tree["parent"]:
-                processes.append(tree["parent"])
-            for child in tree["children"]:
-                if child["pid"] not in seen_pids:
-                    seen_pids.add(child["pid"])
-                    processes.append(child)
-
-    # Step 4: 按运行状态中的 processes 字段过滤，只保留匹配的进程
-    allowed_names = _read_allowed_names(service_name, sub_dir)
-    if allowed_names:
-        processes = [
-            p for p in processes
-            if any(an.lower() in (p.get("process_name") or "").lower() for an in allowed_names)
-        ]
-
-    return {
-        "code": 200,
-        "message": "查询成功",
-        "ip": get_ip(),
-        "data": processes,
-        "summary": {
-            "total_processes": len(processes),
-            "total_cpu_percent": round(sum(p.get("cpu_percent", 0) or 0 for p in processes), 2),
-            "total_memory_rss_bytes": sum(p.get("memory_rss_bytes", 0) or 0 for p in processes),
-            "total_memory_vms_bytes": sum(p.get("memory_vms_bytes", 0) or 0 for p in processes),
-            "total_memory_percent": round(sum(p.get("memory_percent", 0) or 0 for p in processes), 2),
-            "total_threads": sum(p.get("num_threads", 0) or 0 for p in processes),
-            "total_io_read_bytes_per_sec": round(sum(p.get("io_read_bytes_per_sec", 0) or 0 for p in processes), 2),
-            "total_io_write_bytes_per_sec": round(sum(p.get("io_write_bytes_per_sec", 0) or 0 for p in processes), 2),
-        },
-        "service_name": service_name,
-        "version": version,
-        "query_time": datetime.now().isoformat(),
-    }
+    raise HTTPException(status_code=404, detail="不支持的应用类型")

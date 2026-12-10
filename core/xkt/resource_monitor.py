@@ -31,7 +31,7 @@ from utils.app_path import (
     read_state,
     read_state_pids,
 )
-from utils.config_loader import get_apps_dir, load_config
+from utils.config_loader import get_download_dir, load_config
 
 
 # =============================================================================
@@ -48,7 +48,7 @@ _io_baseline: Dict[int, Dict[str, float]] = {}
 
 def _get_apps_path() -> str:
     """获取运行区（server.apps）目录的绝对路径"""
-    apps = get_apps_dir()
+    apps = get_download_dir()
     if apps:
         return apps
     cfg = load_config()

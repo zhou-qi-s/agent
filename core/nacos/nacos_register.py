@@ -46,10 +46,10 @@ from utils.app_path import (
     read_state_pids,
     filter_alive_pids,
 )
-from utils.config_loader import load_config
+from utils.config_loader import get_download_dir, load_config
 
 _CONFIG = load_config()
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
+_APPS_BASE = get_download_dir()
 
 _LOG = "nacos_register"
 

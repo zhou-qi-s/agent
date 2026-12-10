@@ -36,7 +36,7 @@ from utils.app_path import (
     refresh_state_pids,
     get_process_names,
 )
-from utils.config_loader import get_apps_dir, load_config
+from utils.config_loader import get_download_dir, load_config
 
 
 # =============================================================================
@@ -50,7 +50,7 @@ _PLUGIN_SERVICE_ROOT = SUB_DIR_PLUGIN
 
 def _get_apps_path() -> str:
     """获取运行区（server.apps）目录路径"""
-    apps = get_apps_dir()
+    apps = get_download_dir()
     if apps:
         return apps
     cfg = load_config()

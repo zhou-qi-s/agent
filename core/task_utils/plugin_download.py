@@ -65,13 +65,6 @@ _APP_STORE_CFG = _CONFIG.get("app_store", {})
 _APP_STORE_ADDRESS = _APP_STORE_CFG.get("address", "")  # 登录接口地址
 _APP_STORE_USERNAME = _APP_STORE_CFG.get("username", "")  # 登录用户名
 _APP_STORE_PASSWORD = _APP_STORE_CFG.get("password", "")  # 登录密码
-_SERVER = _CONFIG.get("server", {})
-_SERVER_IP = _SERVER.get("ip", "")
-_SERVER_PORT = _SERVER.get("port", "")
-# interface 是顶层节点，包含 registerUrl / deregisterUrl 等路径
-_INTERFACE = _CONFIG.get("interface", {}) or {}
-_INTERFACE_REGISTER_URL = _INTERFACE.get("registerUrl", "")
-_INTERFACE_DEREGISTER_URL = _INTERFACE.get("deregisterUrl", "")
 # ── server 配置 ──
 _SERVER_CFG = _CONFIG.get("server", {})
 

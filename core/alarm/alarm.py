@@ -65,7 +65,6 @@ from core.alarm.alarm_common import (
 # =========================================================
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
 
 # 扫描范围（产品约定，2026-09-20 用户确认）：
 #   资源告警**只覆盖虚拟机应用** —— 即运行区一楼的 {apps}/{服务名}。
@@ -301,28 +300,31 @@ def read_alarm_from_redis(ip: str, service_name: str) -> Dict[str, Any]:
 
 
 def read_version(service_name: str) -> str:
-    """
-    读取服务当前版本号。
-
-    改造后版本号来源：运行区 {apps}/{service_name}/state/config.yaml 的 version 字段
-    （下载阶段已不再生成 {service}/version 文件）
-
-    注意：告警只扫虚拟机应用，故不涉及类别层（displayConsole/plugin）。
-    """
-    state = read_state(service_name)
-    return str(state.get("version", "") or "").strip()
+    """读取当前安装版本（SQLite agent_app_state）。"""
+    try:
+        current = app_state_store.get_current_installed(service_name)
+    except Exception as e:
+        logger.warning("[ALARM] 读取 SQLite 当前版本失败: %s -> %s", service_name, e)
+        return ""
+    return str((current or {}).get("version", "") or "").strip()
 
 
 def read_pids(service_name: str) -> List[int]:
-    """
-    读取服务的进程号列表。
+    """读取当前安装记录的 pid_file，并返回仍存活的 pid。"""
+    try:
+        current = app_state_store.get_current_installed(service_name) or {}
+    except Exception as e:
+        logger.warning("[ALARM] 读取 SQLite 当前安装记录失败: %s -> %s", service_name, e)
+        return []
 
-    改造后 pid 来源：运行区 {apps}/{service_name}/state/config.yaml 的 pids 字段
-    （原为 {service}/{version}/runtime/pid 文件）
-
-    返回全部存活 pid（多进程服务需全部纳入告警检测）。
-    """
-    pids = read_state_pids(service_name)
+    pid_file = str(current.get("pid_file", "") or "").strip()
+    pids: List[int] = []
+    if pid_file and os.path.isfile(pid_file):
+        try:
+            with open(pid_file, "r", encoding="utf-8") as f:
+                pids = [int(v.strip()) for v in f if v.strip().lstrip("-").isdigit()]
+        except Exception as e:
+            logger.warning("[ALARM] 读取 pid_file 失败: %s -> %s", pid_file, e)
     return filter_alive_pids(pids, service_name)
 
 
@@ -367,11 +369,13 @@ def _resolve_runtime_dir(service_name: str, version: str) -> tuple:
     state_name = ""
     service_dir = ""
     for candidate in candidates:
-        candidate_dir = os.path.join(_APPS_BASE, candidate) if _APPS_BASE else ""
-        state = read_state(candidate)
-        if state and state.get("runtime") and candidate_dir and os.path.isdir(candidate_dir):
+        current = app_state_store.get_current_installed(candidate) or {}
+        if app_state_store.normalize_status(current.get("runtime_status")) != app_state_store.STATUS_RUNNING:
+            continue
+        component = find_cache_component_dir(candidate)
+        if component:
             state_name = candidate
-            service_dir = candidate_dir
+            service_dir = component
             break
 
     runtime_dir = ""
@@ -390,6 +394,7 @@ def _resolve_runtime_dir(service_name: str, version: str) -> tuple:
                 break
 
     if not runtime_dir and service_dir:
+        # 下载区服务目录下的 runtime/resources.txt（兼容旧资源文件）
         candidate_runtime = os.path.join(service_dir, "runtime")
         if os.path.isdir(candidate_runtime):
             runtime_dir = candidate_runtime

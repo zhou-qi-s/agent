@@ -19,7 +19,6 @@ server:
         socket_timeout: 15 # 读写超时，需大于任务阻塞读取超时时间
         socket_connect_timeout: 10 #连接超时
   download: /var/cache/agent/download 
-  apps: /var/cache/agent/apps 
   network_interface: "wlp3s0" 
   # FastAPI 配置
   fastapi:
@@ -31,10 +30,6 @@ interface:
   task_report: /api/agent/task_report #任务结果上报
   alarm: /api/agent/alarm #告警上报
   tcp_snapshot: /api/agent/tcp/snapshot #TCP连接快照上报（服务上下游关系用）
-  # nacos注册接口
-  registerUrl: /api/component/register
-  # nacos注销接口
-  deregisterUrl: /api/component/deregister
 version: 1.0.0
 agent:
   retry:
@@ -51,8 +46,6 @@ agent:
     interval: 15    # 采集/上报间隔秒
 
 upload_interval: 10 # 上报间隔秒
-package:
-  json_target_path: /var/cache/agent/json_target # 显控台json文件地址
 
 app_store:
   address: http://127.0.0.1:18099/appStore/admin/login
@@ -69,9 +62,6 @@ log_collect:
   paths:
     - /var/log/*.log
     - /home/*/logs/*.log
-    - /var/cache/agent/apps/*/runtime/*.log
-    - /var/cache/agent/apps/*/logs/*.log
-    - /var/cache/agent/apps/*/log/*.log
     - /var/cache/agent/download/*/*/app/logs/*.log
     - /var/cache/agent/download/*/*/app/log/*.log
     - /var/cache/agent/download/*/*/logs/*.log

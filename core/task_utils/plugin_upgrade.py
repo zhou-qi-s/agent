@@ -37,7 +37,7 @@ from utils.app_path import (
     refresh_state_pids,
     link_to_current,
 )
-from utils.config_loader import load_config
+from utils.config_loader import get_download_dir, load_config
 # 注意：插件升级必须使用「插件版」的下载/安装/启动任务。
 # 虚拟机版（download/install/start）的路径不含 plugin/ 子目录层
 # （{download}/{name}/{version}），会把新版下到 plugin/ 之外，
@@ -49,7 +49,7 @@ from core.task_utils.plugin_start import plugin_start_task
 # ── 全局配置 ──
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
+_APPS_BASE = get_download_dir()
 
 # 本模块处理的应用类别（决定路径中的分层目录）
 _SUB_DIR = SUB_DIR_PLUGIN

@@ -48,22 +48,11 @@ _APP_STORE_CFG = _CONFIG.get("app_store", {})
 _APP_STORE_ADDRESS = _APP_STORE_CFG.get("address", "")  # 登录接口地址
 _APP_STORE_USERNAME = _APP_STORE_CFG.get("username", "")  # 登录用户名
 _APP_STORE_PASSWORD = _APP_STORE_CFG.get("password", "")  # 登录密码
-_SERVER = _CONFIG.get("server", {})
-_SERVER_IP = _SERVER.get("ip", "")
-_SERVER_PORT = _SERVER.get("port", "")
-# interface 是顶层节点，包含 registerUrl / deregisterUrl 等路径
-_INTERFACE = _CONFIG.get("interface", {}) or {}
-_INTERFACE_REGISTER_URL = _INTERFACE.get("registerUrl", "")
-_INTERFACE_DEREGISTER_URL = _INTERFACE.get("deregisterUrl", "")
-# ── server 配置 ──
 _SERVER_CFG = _CONFIG.get("server", {})
 
-# 注：以下 server/interface 相关变量当前在 download 阶段已不再使用
+# 注：server 相关配置当前在 download 阶段已不再使用
 #（下载区只做缓存，不再生成 application.yml），
-# 保留定义是因为 install 阶段生成组件描述文件时仍需同样的取值口径，
-# 便于后续整体迁移到独立的「运行区」构建逻辑中。
-
-
+# 保留 _SERVER_CFG 是为了默认下载目录仍沿用同一取值口径。
 
 
 # 默认下载目录（config.yaml 中 server.download 字段）

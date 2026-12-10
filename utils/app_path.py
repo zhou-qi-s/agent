@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-from utils.config_loader import get_apps_dir, get_download_dir
+from utils.config_loader import get_download_dir
 
 
 _VERSION_SUFFIX_RE = re.compile(r"[._]v?\d+(?:\.\d+)+$", re.IGNORECASE)
@@ -105,7 +105,7 @@ def resolve_sub_dir(app_name: str, roots: Optional[List[str]] = None) -> str:
     if not app_name:
         return ""
     if roots is None:
-        roots = [get_apps_dir(), get_download_dir()]
+        roots = [get_download_dir(), get_download_dir()]
     for sub_dir in SUB_DIR_CANDIDATES:
         for root in roots:
             if not root:
@@ -275,7 +275,7 @@ def find_apps_component_dir(app_name: str, sub_dir: str = "") -> Optional[str]:
     if not app_name:
         return None
 
-    apps_dir = get_apps_dir()
+    apps_dir = get_download_dir()
     if not apps_dir:
         return None
 
@@ -347,7 +347,7 @@ def get_state_dir(app_name: str, sub_dir: str = "") -> Optional[str]:
     if not app_name:
         return None
 
-    apps_dir = get_apps_dir()
+    apps_dir = get_download_dir()
     if not apps_dir:
         return None
 
@@ -372,7 +372,7 @@ def get_nacos_dir(app_name: str, sub_dir: str = "") -> Optional[str]:
     if not app_name:
         return None
 
-    apps_dir = get_apps_dir()
+    apps_dir = get_download_dir()
     if not apps_dir:
         return None
 
@@ -987,7 +987,7 @@ def redirect_writable_dirs(app_name: str, version: str,
     result: Dict[str, Any] = {"linked": [], "moved": [], "errors": []}
 
     download_dir = download_dir or get_download_dir()
-    apps_dir = apps_dir or get_apps_dir()
+    apps_dir = apps_dir or get_download_dir()
     app_name = (app_name or "").strip()
     version = (version or "").strip()
     if not (download_dir and apps_dir and app_name and version):
@@ -1075,7 +1075,7 @@ def link_to_current(app_name: str, version: str,
         {"ok": bool, "error": str, "app_dir": str, "links": [...]}
     """
     download_dir = download_dir or get_download_dir()
-    apps_dir = apps_dir or get_apps_dir()
+    apps_dir = apps_dir or get_download_dir()
 
     if not download_dir or not apps_dir:
         return {"ok": False, "error": "缓存区或运行区路径未配置",

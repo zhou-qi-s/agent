@@ -1,26 +1,11 @@
 """
 进程信息采集模块
 
-【缓存区 / 运行区分离后的采集规则】
-
-以「运行区」为采集依据，逐个服务执行：
-    1. 读 {server.apps}/{服务名}/state/config.yaml
-    2. 判断 runtime 字段：
-         runtime != true  → 服务未运行，跳过
-         runtime == true  → 继续
-    3. 读取其中的 pid 字段（**支持多个 pid**，换行分隔）
-    4. 过滤出仍存活的 pid：
-         全部已死 → 把状态里的 pid 清空、runtime 置 false
-         部分存活 → 把状态里的 pid 更新为存活列表
-    5. 对存活 pid 采集进程详情（含子进程）
-    6. 支持多进程服务：每个存活 pid 各采一条，各自展开子进程
-
-运行区结构：
-    {server.apps}/{服务名}/
-        ├── state/config.yaml     运行状态（pid / name / runtime / version）
-        ├── current -> {download}/{服务名}/{版本}
-        ├── app/bin/config -> current/xxx
-        └── runtime/              采集结果 resources.txt 落点
+运行区已取消。采集规则：
+    1. 只扫描 {server.download} 下载区
+    2. 应用名、版本按 config/app.yaml + SQLite agent_app_state 解析
+    3. 进程按 app.yaml 声明的进程名全机匹配
+    4. resources.txt 写到下载区对应服务目录的 runtime/
 """
 
 import json
@@ -35,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 
-from utils.config_loader import load_config
+from utils.config_loader import get_download_dir, load_config
 from utils.app_path import (
     find_apps_component_dir,
     read_state,
@@ -49,12 +34,11 @@ from utils.util import get_ip
 
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
 
-# 显控台服务的一级目录名：{apps}/displayConsole/{服务名}
+# 显控台服务的一级目录名：{download}/displayConsole/{服务名}
 _XKT_SERVICE_ROOT = "displayConsole"
 
-# 插件应用的一级目录名：{apps}/plugin/{服务名}
+# 插件应用的一级目录名：{download}/plugin/{服务名}
 _PLUGIN_SERVICE_ROOT = "plugin"
 
 
@@ -256,32 +240,7 @@ def _resolve_version(service_name: str, sub_dir: str = "") -> str:
     except Exception as e:
         logging.debug("[版本巡检] 读取本地状态版本失败: %s -> %s", service_name, e)
 
-    root = _APPS_BASE
-    if sub_dir:
-        root = os.path.join(root, sub_dir)
-    current_link = os.path.join(root, service_name, "current")
-    try:
-        if os.path.islink(current_link):
-            target = os.readlink(current_link)
-            # 相对链接按链接所在目录解析
-            if not os.path.isabs(target):
-                target = os.path.join(os.path.dirname(current_link), target)
-            target = os.path.normpath(target)
-            version = os.path.basename(target)
-            if version and version != service_name:
-                return version
-    except OSError as e:
-        logging.warning("[版本巡检] 解析 current 软链失败: %s -> %s", current_link, e)
-
-    # 回退 1：state.version（要求缓存区里真的有这个版本目录）
-    state = read_state(service_name, sub_dir)
-    if state:
-        version = str(state.get("version", "") or "").strip()
-        component_dir = _resolve_component_dir(service_name, sub_dir)
-        if version and component_dir and os.path.isdir(os.path.join(component_dir, version)):
-            return version
-
-    # 回退 2：新模型目录名是 softwareId，必须读 app.yaml 的展示版本
+    # 回退：新模型目录名是 softwareId，必须读 app.yaml 的展示版本
     newest_dir = _latest_cache_version(service_name, sub_dir)
     if not newest_dir:
         return ""
@@ -447,44 +406,6 @@ def _build_process_entry(pid: int, service_name: str, version: str,
     return entry
 
 
-def _sync_state_pids(
-        service_name: str, sub_dir: str, version: str, pids: List[int],
-        proc_names: Optional[List[str]] = None
-) -> None:
-    """
-    把巡检匹配到的 pid 回写进 state/config.yaml。
-
-    ★2026-11-09（第九轮 D4）：停止 / 卸载 / 升级都要按 state 里的 pids 去杀进程，
-    而"信任脚本模式"下包内 start.sh 不一定写 pid 文件 —— 不回写就会出现
-    「巡检看得到进程，但停止/卸载杀不掉，多版本进程并存」。
-    只有状态真的变了才落盘，避免每 10 秒写一次文件。
-    """
-    try:
-        state = read_state(service_name, sub_dir) or {}
-        cur = sorted(int(p) for p in (state.get("pids") or []) if str(p).strip())
-        new = sorted(int(p) for p in pids)
-        runtime = bool(new)
-        if cur == new and bool(state.get("runtime")) == runtime \
-                and (not version or state.get("version") == version):
-            return
-        state.update({
-            "pids": new,
-            # processes 必须保留进程名，不能写 PID（PID 只能放 pids）。
-            "processes": [str(name) for name in (proc_names or [])],
-            "name": service_name,
-            "runtime": runtime,
-            "version": version or state.get("version", ""),
-        })
-        state.pop("pid", None)
-        if write_state(service_name, state, sub_dir):
-            logging.info("[name巡检] 回写 state: %s runtime=%s pids=%s",
-                         service_name, runtime, new)
-        else:
-            logging.warning("[name巡检] 回写 state 失败: %s", service_name)
-    except Exception as e:
-        logging.warning("[name巡检] 回写 state 异常: %s -> %s", service_name, e)
-
-
 def _collect_service_processes(
         service_dir: str, entry: str, timestamp: int, sub_dir: str = ""
 ) -> Tuple[str, List[Dict[str, Any]]]:
@@ -601,16 +522,13 @@ def _scan_roots(base: str) -> List[Tuple[str, str]]:
 
 def _iter_service_dirs() -> List[Tuple[str, str, str]]:
     """
-    收集所有需要采集的服务（**缓存区 + 运行区，缓存区优先**）。
+    收集所有需要采集的服务（只扫描下载区）。
 
-    ★2026-11-05：现场「只有缓存区、没有运行区」—— 应用直接放在
-    {download}[/{sub_dir}]/{服务名}/{版本}/ 下，没有 current 软链、
-    甚至没有 state/config.yaml。原实现只扫运行区并要求 state 存在，
-    这类部署会整个漏检，平台状态永远不更新。
+    运行区已取消，应用状态以 SQLite（agent_app_state）为准，
+    版本目录仍在 {download}[/{sub_dir}]/{服务名}/{版本}/。
 
     判据：
-        缓存区：{download}[/{sub_dir}]/{服务名}/ 下存在带 config/app.yaml 的版本目录
-        运行区：{apps}[/{sub_dir}]/{服务名}/state/config.yaml（旧结构，兼容保留）
+        {download}[/{sub_dir}]/{服务名}/ 下存在带 config/app.yaml 的版本目录
 
     返回:
         [(service_dir, service_name, sub_dir), ...]
@@ -641,21 +559,6 @@ def _iter_service_dirs() -> List[Tuple[str, str, str]]:
             base_name = _service_base_name(entry)
             if _latest_cache_version(base_name, sub_dir):
                 _add(component_dir, base_name, sub_dir)
-
-    # ② 运行区（旧结构兼容）
-    for root, sub_dir in _scan_roots(_APPS_BASE):
-        try:
-            entries = os.listdir(root)
-        except Exception as e:
-            logging.warning("[服务扫描] 读取运行区目录失败: %s -> %s", root, e)
-            continue
-        for entry in entries:
-            service_dir = os.path.join(root, entry)
-            if os.path.islink(service_dir) or not os.path.isdir(service_dir):
-                continue
-            if not os.path.isfile(os.path.join(service_dir, "state", "config.yaml")):
-                continue
-            _add(service_dir, entry, sub_dir)
 
     return tasks
 
@@ -689,11 +592,7 @@ def collect_all_processes(max_workers: int = 8) -> List[Dict[str, Any]]:
     result: List[Dict[str, Any]] = []
     timestamp = int(datetime.now().timestamp() * 1000)
 
-    if not _APPS_BASE or not os.path.isdir(_APPS_BASE):
-        logging.warning("[collect_all_processes] 运行区目录不存在: %s", _APPS_BASE)
-        return result
-
-    # Step 1: 收集所有待采集的服务目录（扫运行区，含显控台 displayConsole 下的服务）
+    # Step 1: 收集所有待采集的服务目录（只扫下载区，含显控台 displayConsole 下的服务）
     service_tasks: List[Tuple[str, str, str]] = _iter_service_dirs()  # [(service_dir, entry, sub_dir), ...]
 
     if not service_tasks:
@@ -756,10 +655,6 @@ def collect_all_with_agg(max_workers: int = 8) -> Tuple[List[Dict[str, Any]], Li
     timestamp = int(datetime.now().timestamp() * 1000)
     processes: List[Dict[str, Any]] = []
     aggs: List[Dict[str, Any]] = []
-
-    if not _APPS_BASE or not os.path.isdir(_APPS_BASE):
-        logging.warning("[collect_all_with_agg] 运行区目录不存在: %s", _APPS_BASE)
-        return processes, aggs
 
     service_tasks = _iter_service_dirs()
     if not service_tasks:
@@ -961,25 +856,44 @@ def sync_redis_to_resources(expire: int = 600) -> Dict[str, Any]:
         logging.error("[sync_redis_to_resources] Redis 连接失败: %s", e)
         return {"success": False, "synced": 0, "failed": 0, "error": str(e)}
 
-    if not _APPS_BASE or not os.path.isdir(_APPS_BASE):
-        logging.warning("[sync_redis_to_resources] 运行区目录不存在: %s", _APPS_BASE)
-        return {"success": False, "synced": 0, "failed": 0, "error": "运行区目录不存在"}
-
-    # 收集所有服务 → 版本 → PID 的映射（扫运行区，含显控台 displayConsole 下的服务）
+    # 收集所有服务 → 版本 → PID 的映射（只扫下载区，含显控台 displayConsole 下的服务）
     # service_map: {service_dir: {"service_name": "xxx", "version": "1.0.0", "pids": [123, 456]}}
     service_map: Dict[str, Dict[str, Any]] = {}
 
+    try:
+        from core import app_state_store
+        status_rows = app_state_store.list_current_status()
+    except Exception as e:
+        logging.warning("[sync_redis_to_resources] 读取 Agent 状态表失败: %s", e)
+        return {"success": False, "synced": 0, "failed": 0, "error": str(e)}
+
+    running_by_name: Dict[str, Dict[str, Any]] = {}
+    for row in status_rows:
+        if app_state_store.normalize_status(row.get("runtime_status")) != app_state_store.STATUS_RUNNING:
+            continue
+        name = str(row.get("service_name") or "").strip()
+        if not name:
+            continue
+        running_by_name[name] = row
+
     for service_dir, entry, sub_dir in _iter_service_dirs():
-        # 读运行状态：runtime 必须为 true
-        # 注意带 sub_dir：显控台/插件服务在运行区多一层，少了它读不到状态
-        state = read_state(entry, sub_dir)
-        if not state or not state.get("runtime"):
+        # 运行状态以 SQLite 为权威；没有运行中记录的服务不再写 resources.txt
+        status = running_by_name.get(entry)
+        if not status:
             continue
 
-        version = str(state.get("version", "") or "").strip()
+        version = str(status.get("version", "") or "").strip()
 
-        # 取 pids 数组，过滤存活
-        alive = filter_alive_pids(read_state_pids(entry, sub_dir), entry)
+        # PID 来自安装回执里的 pid_file；没有 pid_file 则跳过（不再读 state/config.yaml）
+        pid_file = str(status.get("pid_file", "") or "").strip()
+        raw_pids: List[int] = []
+        if pid_file and os.path.isfile(pid_file):
+            try:
+                with open(pid_file, "r", encoding="utf-8") as f:
+                    raw_pids = [int(x) for x in normalize_pid_list(f.read())]
+            except Exception as e:
+                logging.warning("[sync_redis_to_resources] 读取 pid_file 失败 %s: %s", pid_file, e)
+        alive = filter_alive_pids(raw_pids, entry)
         if not alive:
             continue
 
