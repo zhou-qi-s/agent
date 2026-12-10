@@ -49,20 +49,22 @@ from core.task_utils.xkt_stop import xkt_stop_task
 from core.task_utils.xkt_upgrade import xkt_upgrade_task
 from core.task_utils.xkt_rollback import xkt_rollback_task
 from core.task_utils.xkt_uninstall import xkt_uninstall_task
-from core.task_utils.plugin_download import plugin_download_task
-from core.task_utils.plugin_install import plugin_install_task
-from core.task_utils.plugin_start import plugin_start_task
-from core.task_utils.plugin_stop import plugin_stop_task
-from core.task_utils.plugin_upgrade import plugin_upgrade_task
-from core.task_utils.plugin_rollback import plugin_rollback_task
-from core.task_utils.plugin_uninstall import plugin_uninstall_task
+# [临时禁用] PLUGIN 节点类型已下线
+# from core.task_utils.plugin_download import plugin_download_task
+# from core.task_utils.plugin_install import plugin_install_task
+# from core.task_utils.plugin_start import plugin_start_task
+# from core.task_utils.plugin_stop import plugin_stop_task
+# from core.task_utils.plugin_upgrade import plugin_upgrade_task
+# from core.task_utils.plugin_rollback import plugin_rollback_task
+# from core.task_utils.plugin_uninstall import plugin_uninstall_task
 from core.task_utils.start import start_task
 from core.task_utils.stop import stop_task
 from core.task_utils.uninstall import uninstall_task
 from core.task_utils.upgrade import upgrade_task
-from core.task_utils.containerStart import container_start_task
-from core.task_utils.containerStop import container_stop_task
-from core.task_utils.containerRestart import container_restart_task
+# [临时禁用] CONTAINER / K8s 节点类型已下线
+# from core.task_utils.containerStart import container_start_task
+# from core.task_utils.containerStop import container_stop_task
+# from core.task_utils.containerRestart import container_restart_task
 from core.task_utils.log_source import (
     log_source_upsert_task,
     log_source_delete_task,
@@ -215,13 +217,14 @@ TASK_TYPE_REQUIREMENT = {
     "xkt_upgrade": "DISPLAY_CONSOLE",
     "xkt_rollback": "DISPLAY_CONSOLE",
     "xkt_uninstall": "DISPLAY_CONSOLE",
-    "plugin_download": "PLUGIN",
-    "plugin_install": "PLUGIN",
-    "plugin_start": "PLUGIN",
-    "plugin_stop": "PLUGIN",
-    "plugin_upgrade": "PLUGIN",
-    "plugin_rollback": "PLUGIN",
-    "plugin_uninstall": "PLUGIN",
+    # [临时禁用] PLUGIN 节点类型已下线
+    # "plugin_download": "PLUGIN",
+    # "plugin_install": "PLUGIN",
+    # "plugin_start": "PLUGIN",
+    # "plugin_stop": "PLUGIN",
+    # "plugin_upgrade": "PLUGIN",
+    # "plugin_rollback": "PLUGIN",
+    # "plugin_uninstall": "PLUGIN",
 }
 
 
@@ -263,17 +266,19 @@ TASK_HANDLERS = {
     "xkt_upgrade": xkt_upgrade_task,
     "xkt_rollback": xkt_rollback_task,
     "xkt_uninstall": xkt_uninstall_task,
-    "plugin_download": plugin_download_task,
-    "plugin_install": plugin_install_task,
-    "plugin_start": plugin_start_task,
-    "plugin_stop": plugin_stop_task,
-    "plugin_upgrade": plugin_upgrade_task,
-    "plugin_rollback": plugin_rollback_task,
-    "plugin_uninstall": plugin_uninstall_task,
+    # [临时禁用] PLUGIN 节点类型已下线
+    # "plugin_download": plugin_download_task,
+    # "plugin_install": plugin_install_task,
+    # "plugin_start": plugin_start_task,
+    # "plugin_stop": plugin_stop_task,
+    # "plugin_upgrade": plugin_upgrade_task,
+    # "plugin_rollback": plugin_rollback_task,
+    # "plugin_uninstall": plugin_uninstall_task,
     "rollback": rollback_task,
-    "container_start": container_start_task,
-    "container_stop": container_stop_task,
-    "container_restart": container_restart_task,
+    # [临时禁用] CONTAINER / K8s 节点类型已下线
+    # "container_start": container_start_task,
+    # "container_stop": container_stop_task,
+    # "container_restart": container_restart_task,
     "log_source_upsert": log_source_upsert_task,
     "log_source_delete": log_source_delete_task,
     "log_source_status": log_source_status_task,

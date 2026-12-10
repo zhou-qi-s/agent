@@ -30,7 +30,9 @@ import os
 import traceback
 from typing import Any, Dict, Optional
 
+from core import app_state_store
 from core.executor.shell import Shell
+from core.task_utils.install_script import InstallScriptError, prepare_script_execution
 from utils.app_path import (
     SUB_DIR_PLUGIN,
     find_cache_version_dir,
@@ -113,6 +115,8 @@ def plugin_install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int
     file_name = str(parameters.get("file_name", "") or "").strip()
     version = str(parameters.get("version", "") or "").strip()
     sub_dir = str(parameters.get("sub_dir", "") or SUB_DIR_PLUGIN).strip()
+    software_id = str(parameters.get("softwareId") or parameters.get("software_id")
+                       or parameters.get("file_name") or parameters.get("app_id") or "").strip()
 
     # ── 参数校验 ──
     if not task_id:
@@ -247,19 +251,20 @@ def plugin_install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int
         )
     logging.info(f"[插件安装] 运行状态已更新: {state}")
 
-    # ── 第六步：定位安装脚本（运行区，经软链接访问） ──
-    script_path = _find_install_script(app_dir)
-    if script_path is None:
-        bin_dir = os.path.join(app_dir, "bin")
+    # ── 第六步：校验原包脚本路径 ──
+    bin_dir = os.path.join(version_dir, "bin")
+    execute_script = str(parameters.get("execute_script") or "install.sh").strip()
+    script_path = os.path.join(bin_dir, execute_script)
+    if not os.path.isfile(script_path) or os.path.islink(script_path):
         return _build_result(
-            task_id, False, f"未找到安装脚本: {bin_dir}/install.sh",
+            task_id, False, f"未找到安装脚本: {script_path}",
             data={"component_dir": component_dir, "version": version, "sub_dir": sub_dir,
-                  "bin_dir": bin_dir},
+                  "bin_dir": bin_dir, "execute_script": execute_script},
             error_type="InstallScriptNotFound",
-            error_message=f"未在 {bin_dir} 中找到 install.sh",
+            error_message=f"未在 {bin_dir} 中找到 {execute_script}",
         )
 
-    logging.info(f"[插件安装] 定位到安装脚本: {script_path}")
+    logging.info(f"[插件安装] 原包安装脚本: {script_path}")
 
     # ── 第六步之后：生成「队列配置文件」（平台下发了 install_dir 才做）──
     # 平台在「插件安装」弹窗里让用户填一个文件夹位置，并随任务下发：
@@ -308,51 +313,28 @@ def plugin_install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int
                 tb=traceback.format_exc(),
             )
 
-    # ── 执行安装脚本 ──
+    # ── 执行安装脚本：编辑内容只在本次任务的临时工作区生效 ──
     script_timeout = timeout if timeout > 0 else 300
+    try:
+        workspace = prepare_script_execution(
+            version_dir,
+            parameters.get("install_scripts"),
+            parameters.get("execute_script"),
+        )
+        script_path = workspace.script_path or script_path
+    except InstallScriptError as e:
+        return _build_result(
+            task_id, False, f"安装脚本参数不合法: {e}",
+            data={"component_dir": component_dir, "version": version, "sub_dir": sub_dir},
+            error_type="InvalidInstallScript", error_message=str(e),
+        )
     try:
         result = Shell.run_script(
             script_path=script_path,
             timeout=script_timeout,
         )
-
-        if result.success:
-            logging.info(f"[插件安装] 安装脚本执行成功: {script_path}")
-            return _build_result(
-                task_id, True, "安装成功",
-                data={
-                    "status": "installed",
-                    "file_name": file_name,
-                    "version": version,
-                    "sub_dir": sub_dir,
-                    "script_path": script_path,
-                    "app_dir": app_dir,
-                    "apps_dir": _APPS_BASE,
-                    "links": link_result["links"],
-                    "exit_code": result.code,
-                    "stdout": result.stdout,
-                },
-            )
-        else:
-            logging.error(f"[插件安装] 安装脚本执行失败: exit_code={result.code}, stderr={result.stderr}")
-            return _build_result(
-                task_id, False, f"安装脚本执行失败 (exit_code={result.code})",
-                data={
-                    "status": "install_failed",
-                    "file_name": file_name,
-                    "version": version,
-                    "sub_dir": sub_dir,
-                    "script_path": script_path,
-                    "app_dir": app_dir,
-                    "exit_code": result.code,
-                    "stdout": result.stdout,
-                    "stderr": result.stderr,
-                },
-                error_type="InstallScriptError",
-                error_message=result.stderr or f"安装脚本返回非零退出码: {result.code}",
-            )
-
     except Exception as e:
+        workspace.cleanup()
         logging.error(f"[插件安装] 安装脚本执行异常: {e}")
         return _build_result(
             task_id, False, f"安装脚本执行异常: {e}",
@@ -367,6 +349,54 @@ def plugin_install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int
             error_type=type(e).__name__,
             error_message=str(e),
             tb=traceback.format_exc(),
+        )
+    workspace.cleanup()
+
+    if result.success:
+        logging.info(f"[插件安装] 安装脚本执行成功: {script_path}")
+        try:
+            app_state_store.mark_installed(
+                service_name=file_name,
+                version=version,
+                software_id=software_id,
+                application_id=parameters.get("application_id"),
+                file_name=file_name,
+                app_type=parameters.get("app_type") or 4,
+            )
+        except Exception as e:
+            logging.warning("[插件安装] 写入 Agent 应用状态表失败: %s", e)
+        return _build_result(
+            task_id, True, "安装成功",
+            data={
+                "status": "installed",
+                "file_name": file_name,
+                "version": version,
+                "sub_dir": sub_dir,
+                "script_path": script_path,
+                "app_dir": app_dir,
+                "apps_dir": _APPS_BASE,
+                "links": link_result["links"],
+                "exit_code": result.code,
+                "stdout": result.stdout,
+            },
+        )
+    else:
+        logging.error(f"[插件安装] 安装脚本执行失败: exit_code={result.code}, stderr={result.stderr}")
+        return _build_result(
+            task_id, False, f"安装脚本执行失败 (exit_code={result.code})",
+            data={
+                "status": "install_failed",
+                "file_name": file_name,
+                "version": version,
+                "sub_dir": sub_dir,
+                "script_path": script_path,
+                "app_dir": app_dir,
+                "exit_code": result.code,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+            },
+            error_type="InstallScriptError",
+            error_message=result.stderr or f"安装脚本返回非零退出码: {result.code}",
         )
 
 

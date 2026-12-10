@@ -354,6 +354,9 @@ def check_and_report_k8s_alarms() -> List[Dict[str, Any]]:
                         report_alarm(
                             alarm_type=ALARM_TYPE_CPU,
                             service_name=alarm_label,
+                            namespace=namespace,
+                            pod_name=pod_name,
+                            alarm_dimension="service",
                             alarm_name=f"{namespace}/{pod_name} CPU告警",
                             content=(
                                 f"容器 {namespace}/{pod_name} CPU 使用 {cpu_percent:.1f}%，"

@@ -13,7 +13,7 @@
 """
 
 import time
-from typing import Dict
+from typing import Any, Dict, Optional
 
 import requests
 
@@ -73,40 +73,60 @@ def report_alarm(
         service_name: str,
         alarm_name: str,
         content: str,
+        ip: Optional[str] = None,
+        server_id: Optional[Any] = None,
+        instance_id: Optional[Any] = None,
+        application_id: Optional[Any] = None,
+        namespace: Optional[str] = None,
+        pod_name: Optional[str] = None,
+        release_name: Optional[str] = None,
+        alarm_dimension: Optional[str] = None,
 ) -> bool:
     """
     上报告警到服务端。
 
-    参数格式对应 Java AlarmForm:
-        alarmName  - 告警名称
-        alarmType  - 告警类型 (1:CPU, 2:内存, 3:IO, 4:进程不存在)
-        ip         - 本机 IP
-        content    - 告警内容
-        alarmTime  - 告警时间(毫秒时间戳)
+    归属字段优先使用平台下发的稳定 ID（server_id/instance_id）；没有时仍保留
+    service_name + ip，由平台侧按 IP/服务名回退匹配。实例 IP 不写入应用包配置。
     """
     try:
         url = _build_alarm_url()
         current_time_ms = int(time.time() * 1000)
+        report_ip = str(ip or "").strip() or get_local_ip()
 
-        payload = {
+        payload: Dict[str, Any] = {
             "alarmName": alarm_name,
             "alarmType": alarm_type,
-            "ip": get_local_ip(),
+            "ip": report_ip,
             "content": content,
             "alarmTime": current_time_ms,
+            "serviceName": str(service_name or "").strip(),
         }
+        if server_id is not None and str(server_id).strip():
+            payload["serverId"] = server_id
+        if instance_id is not None and str(instance_id).strip():
+            payload["instanceId"] = instance_id
+        if application_id is not None and str(application_id).strip():
+            payload["applicationId"] = str(application_id).strip()
+        if alarm_dimension:
+            payload["alarmDimension"] = alarm_dimension
+        if namespace:
+            payload["namespace"] = namespace
+        if pod_name:
+            payload["podName"] = pod_name
+        if release_name:
+            payload["releaseName"] = release_name
 
-        # === 诊断日志：确认实际上报的 alarmType ===
         logger.info(
-            "[ALARM-SEND] alarmType=%s alarmName=%s ip=%s url=%s",
-            alarm_type, alarm_name, get_local_ip(), url,
+            "[ALARM-SEND] alarmType=%s alarmName=%s ip=%s serverId=%s instanceId=%s url=%s",
+            alarm_type, alarm_name, report_ip,
+            payload.get("serverId"), payload.get("instanceId"), url,
         )
 
         response = requests.post(url, json=payload, timeout=5, headers=sign_headers(url))
         success = response.status_code == 200
 
         if success:
-            logger.info("[ALARM] 上报成功: %s", payload)
+            logger.info("[ALARM] 上报成功: alarmName=%s alarmType=%s", alarm_name, alarm_type)
         else:
             logger.warning("[ALARM] 上报失败: %s", response.text)
 

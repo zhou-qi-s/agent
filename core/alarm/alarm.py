@@ -1,20 +1,11 @@
 """
 进程资源告警模块
 
-功能：
-1. 从 Redis 扫描 alarm:{ip}:* 规则，发现本机需要检测的服务
-2. 读运行区状态 {apps}/{service}/state/config.yaml 获取版本号与进程号
-3. 读取 {apps}/{service}/runtime/resources.txt 拿到各进程资源实际值
-4. 与 Redis 中的阈值比对，超出则上报告警
-5. 将采集数据写入 runtime/resources.txt
-
-运行区目录结构：
-{apps}/
-  my-service/
-    state/
-      config.yaml      ← 运行状态（pids / processes / name / runtime / version）
-    runtime/
-      resources.txt    ← 采集数据 JSON（由 process_info.py 写入）
+普通应用按应用级规则检查：
+1. 从 Redis 扫描 alarm:{ip}:* 规则，service_name 即平台应用主表 ID
+2. 从 SQLite agent_app_state 的 current_installed=1 取当前版本和 pid_file
+3. 从 pid_file 读取受控 PID，用 psutil 直接采集 CPU / 内存 / IO
+4. 与 Redis 阈值比对，超出则上报告警，并回写 application_id
 
 Redis 告警阈值键格式：
 Key:   alarm:{ip}:{service_name}
@@ -32,19 +23,30 @@ CPU 采集说明：
 
 import json
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional
 
 import psutil
 
-from utils.app_path import (
-    read_state,
-    read_state_pids,
-    filter_alive_pids,
-)
+from utils.app_path import is_process_alive, normalize_pid_list
 from utils.config_loader import load_config
 from utils.logger import logger
 from utils.redis_client import get_redis
+from core import app_state_store
+
+def _to_optional_int(value: Any) -> Optional[int]:
+    """把 Redis 规则里的 platform ID 转成整数；空值/非法值返回 None。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
 
 # ---- 复用 alarm_common.py 的常量、缓存和上报能力 ----
 from core.alarm.alarm_common import (
@@ -334,36 +336,79 @@ def read_pid(service_name: str) -> Optional[int]:
     return pids[0] if pids else None
 
 
-def discover_running_services() -> List[Dict]:
-    """
-    从 Redis 扫描所有 alarm:{ip}:* 的 key, 以此为驱动发现运行中的服务。
+_VERSION_SUFFIX = re.compile(r"[.\-_]v?\d+(?:[.\-_]\d+)*$")
 
-    改造后运行态信息来自运行区：
-        {apps}/{service_name}/state/config.yaml
-        {apps}/{service_name}/runtime/resources.txt
 
-    Returns:
-        [
-            {
-                "service_name": "my-service",
-                "version": "1.0.0",
-                "pids": [12345, 12346],
-                "runtime_dir": "/var/cache/agent/apps/my-service/runtime",
-                "cpu_threshold": 90,
-                "memory_threshold_mb": 1024.0,
-                "io_threshold": 500,
-            }
-        ]
-    """
-    if not _APPS_BASE or not os.path.isdir(_APPS_BASE):
-        logger.warning("[ALARM] 运行区目录不存在: %s", _APPS_BASE)
+def _service_aliases(service_name: str) -> List[str]:
+    """平台应用名可能带版本后缀，运行区状态目录可能用短名；生成候选名按优先级匹配。"""
+    name = str(service_name or "").strip()
+    if not name:
         return []
+    aliases = [name]
+    base = _VERSION_SUFFIX.sub("", name).strip()
+    if base and base != name:
+        aliases.append(base)
+    short = name.split(".", 1)[0].strip()
+    if short and short not in aliases:
+        aliases.append(short)
+    return aliases
 
+
+def _resolve_runtime_dir(service_name: str, version: str) -> tuple:
+    """
+    返回 (state_name, service_dir, runtime_dir)。
+
+    平台 Redis key 用的是软件仓库完整应用名（可能带版本后缀），
+    状态目录可能落在短名或“去版本后缀”的目录；resources.txt 则由
+    进程采集线程写在缓存版本目录或运行区 runtime 目录。
+    """
+    candidates = _service_aliases(service_name)
+
+    state_name = ""
+    service_dir = ""
+    for candidate in candidates:
+        candidate_dir = os.path.join(_APPS_BASE, candidate) if _APPS_BASE else ""
+        state = read_state(candidate)
+        if state and state.get("runtime") and candidate_dir and os.path.isdir(candidate_dir):
+            state_name = candidate
+            service_dir = candidate_dir
+            break
+
+    runtime_dir = ""
+    for candidate in candidates:
+        component = find_cache_component_dir(candidate)
+        if component and version:
+            version_dir = find_cache_version_dir(candidate, version)
+            candidate_runtime = os.path.join(version_dir, "runtime") if version_dir else ""
+            if candidate_runtime and os.path.isdir(candidate_runtime):
+                runtime_dir = candidate_runtime
+                break
+        if component:
+            candidate_runtime = os.path.join(component, "runtime")
+            if os.path.isdir(candidate_runtime):
+                runtime_dir = candidate_runtime
+                break
+
+    if not runtime_dir and service_dir:
+        candidate_runtime = os.path.join(service_dir, "runtime")
+        if os.path.isdir(candidate_runtime):
+            runtime_dir = candidate_runtime
+
+    return state_name, service_dir, runtime_dir
+
+
+def discover_running_services() -> List[Dict]:
+    """从 Redis 应用级规则发现告警目标。
+
+    普通应用不再使用运行区：
+        · 当前版本来自 SQLite current_installed=1
+        · 受控 PID 来自当前安装记录的 pid_file
+        · 资源值直接用 psutil 采集
+    """
     result: List[Dict] = []
     local_ip = get_local_ip()
     logger.info("[ALARM-SCAN] 本机IP=%s, 开始扫描 Redis alarm:%s:*", local_ip, local_ip)
 
-    # ---- 第1步：从 Redis 扫描所有 alarm:{ip}:* 的 key ----
     try:
         r = get_redis()
         alarm_keys = list(r.scan_iter(match=f"alarm:{local_ip}:*", count=100))
@@ -376,62 +421,45 @@ def discover_running_services() -> List[Dict]:
         logger.warning("[ALARM] Redis 中无 alarm:%s:* 规则，告警检测跳过", local_ip)
         return []
 
-    # ---- 第2步：逐个 key 提取 service_name, 匹配本地服务 ----
-    logger.info("[ALARM-SCAN] 开始逐个匹配服务, _APPS_BASE=%s", _APPS_BASE)
+    prefix = f"alarm:{local_ip}:"
     for key in alarm_keys:
         key_str = key if isinstance(key, str) else key.decode("utf-8")
-        # 从 alarm:192.168.0.4:RuoYi-springboot2 提取 service_name
-        prefix = f"alarm:{local_ip}:"
         if not key_str.startswith(prefix):
-            logger.warning("[ALARM-SCAN] key 前缀不匹配，跳过: %s (期望前缀: %s)", key_str, prefix)
             continue
         service_name = key_str[len(prefix):]
         logger.info("[ALARM-SCAN] 匹配到 service_name=%s", service_name)
 
-        # 检查运行区服务目录（只看一楼：资源告警只覆盖虚拟机应用）
-        service_dir = os.path.join(_APPS_BASE, service_name)
-        if not os.path.isdir(service_dir):
-            logger.info("[ALARM-SCAN] 不在扫描范围（非虚拟机应用）或未安装，跳过: %s", service_dir)
+        current = app_state_store.get_current_installed(service_name)
+        if not current:
+            logger.warning("[ALARM] SQLite 中没有当前安装版本，跳过: %s", service_name)
             continue
 
-        # 从运行状态文件取版本号与进程
-        state = read_state(service_name)
-        if not state:
-            logger.warning("[ALARM] 状态文件缺失，跳过: %s", service_name)
-            continue
-        if not state.get("runtime"):
-            logger.info("[ALARM] 服务未运行，跳过: %s", service_name)
-            continue
-
-        version = read_version(service_name)
+        version = str(current.get("version") or "").strip()
         if not version:
-            logger.warning("[ALARM] 状态文件中版本号缺失，跳过: %s", service_name)
+            logger.warning("[ALARM] 当前安装记录没有版本，跳过: %s", service_name)
             continue
 
-        # 从 Redis 读告警规则
         alarm_rules = read_alarm_from_redis(local_ip, service_name)
         cpu_threshold = alarm_rules.get("cpu")
         memory_threshold = alarm_rules.get("memory")
         io_threshold = alarm_rules.get("io")
-        logger.info("[ALARM-SCAN] 服务=%s 阈值: cpu=%s mem=%s io=%s", service_name, cpu_threshold, memory_threshold, io_threshold)
-
         if cpu_threshold is None or memory_threshold is None or io_threshold is None:
-            logger.warning("[ALARM] Redis 告警阈值不完整，跳过: %s (cpu=%s mem=%s io=%s)", service_name, cpu_threshold, memory_threshold, io_threshold)
+            logger.warning("[ALARM] Redis 告警阈值不完整，跳过: %s", service_name)
             continue
 
-        # 运行区 runtime 目录（resources.txt 落点）
-        runtime_dir = os.path.join(service_dir, "runtime")
-        if not os.path.isdir(runtime_dir):
-            logger.warning("[ALARM] runtime 目录不存在: %s, 跳过", runtime_dir)
-            continue
-
-        # 从状态文件读取 pids（多进程服务全部纳入）
-        pids = read_pids(service_name)
+        pid_file = str(current.get("pid_file") or "").strip()
+        pids: List[int] = []
+        if pid_file and os.path.isfile(pid_file):
+            try:
+                with open(pid_file, "r", encoding="utf-8") as f:
+                    pids = [int(p) for p in normalize_pid_list(f.read())]
+            except Exception as e:
+                logger.warning("[ALARM] 读取 pid_file 失败: %s -> %s", pid_file, e)
+        pids = [p for p in pids if is_process_alive(p)]
         if not pids:
-            logger.warning("[ALARM] 状态文件中无存活进程，跳过: %s", service_name)
+            logger.warning("[ALARM] 当前安装版本没有存活的受控进程，跳过: %s", service_name)
             continue
 
-        # 确保阈值为数值类型（Redis 返回的 JSON 值为字符串）
         try:
             cpu_threshold = float(cpu_threshold)
             memory_threshold = float(memory_threshold)
@@ -440,12 +468,21 @@ def discover_running_services() -> List[Dict]:
             logger.warning("[ALARM] 告警阈值格式错误: %s -> %s", service_name, e)
             continue
 
+        application_id = str(
+            alarm_rules.get("catalog_application_id")
+            or alarm_rules.get("application_id")
+            or service_name
+        ).strip()
         result.append({
             "service_name": service_name,
+            "report_service_name": str(alarm_rules.get("service_name") or service_name).strip(),
+            "report_ip": str(alarm_rules.get("node_ip") or local_ip).strip(),
+            "application_id": application_id,
+            "server_id": _to_optional_int(alarm_rules.get("server_id")),
+            "instance_id": _to_optional_int(alarm_rules.get("instance_id")),
             "version": version,
             "pids": pids,
-            "pid": pids[0],          # 兼容旧调用方
-            "runtime_dir": runtime_dir,
+            "pid": pids[0],
             "cpu_threshold": cpu_threshold,
             "memory_threshold_mb": memory_threshold,
             "io_threshold": io_threshold,
@@ -454,6 +491,23 @@ def discover_running_services() -> List[Dict]:
     logger.info("[ALARM-SCAN] 扫描完成, 共匹配到 %d 个有效服务: %s",
                 len(result), [s["service_name"] for s in result])
     return result
+
+
+def _read_resources_from_pids(pids: List[int]) -> Optional[Dict[str, float]]:
+    """按受控 PID 直接用 psutil 汇总资源；任一 PID 可读即返回汇总值。"""
+    total = {"cpu": 0.0, "mem": 0.0, "io": 0.0}
+    got = False
+    for pid in pids:
+        value = check_process_resource(pid)
+        if not value:
+            continue
+        got = True
+        total["cpu"] += float(value.get("cpu") or 0)
+        total["mem"] += float(value.get("memory") or 0)
+        total["io"] += float(value.get("io") or 0)
+    if not got:
+        return None
+    return {k: round(v, 2) for k, v in total.items()}
 
 
 def _read_all_resources(runtime_dir: str) -> Optional[Dict[str, float]]:
@@ -555,23 +609,26 @@ def check_and_report_alarms() -> List[Dict]:
         # 冷却 key 与告警展示用首个 pid（多进程服务合并为一条告警）
         pid = pids[0] if pids else None
         pid_text = ",".join(str(p) for p in pids) if pids else "-"
-        runtime_dir = svc["runtime_dir"]
         cpu_threshold = svc["cpu_threshold"]
         memory_threshold_mb = svc["memory_threshold_mb"]
         io_threshold = svc["io_threshold"]
 
-        # ---- 从 resources.txt 读取所有进程资源数据（主进程+子进程累加） ----
-        resources = _read_all_resources(runtime_dir)
+        # ---- 直接用 psutil 采集受控 PID 资源，不依赖运行区 resources.txt ----
+        resources = _read_resources_from_pids(pids)
 
         if resources is None:
-            # resources.txt 不存在或无数据
-            logger.warning("[ALARM-CHECK] 服务=%s PID=%s, resources.txt 无数据, 尝试上报进程异常", service_name, pid_text)
+            logger.warning("[ALARM-CHECK] 服务=%s PID=%s, 进程资源不可用, 尝试上报进程异常", service_name, pid_text)
             if can_report_alarm(pid, ALARM_TYPE_PROCESS_NOT_FOUND):
                 report_alarm(
                     alarm_type=ALARM_TYPE_PROCESS_NOT_FOUND,
-                    service_name=service_name,
+                    service_name=svc.get("report_service_name") or service_name,
                     alarm_name=f"{service_name} 进程异常",
-                    content=f"服务 {service_name}(PID:{pid_text}) 进程可能未启动，resources.txt 无数据",
+                    content=f"服务 {service_name}(PID:{pid_text}) 进程资源不可读取，可能未启动",
+                    ip=svc.get("report_ip"),
+                    application_id=svc.get("application_id"),
+                    server_id=svc.get("server_id"),
+                    instance_id=svc.get("instance_id"),
+                    alarm_dimension="service",
                 )
                 reported.append({
                     "type": "process_not_found",
@@ -596,9 +653,14 @@ def check_and_report_alarms() -> List[Dict]:
             if can_report_alarm(pid, ALARM_TYPE_CPU):
                 report_alarm(
                     alarm_type=ALARM_TYPE_CPU,
-                    service_name=service_name,
+                    service_name=svc.get("report_service_name") or service_name,
                     alarm_name=f"{service_name} CPU告警",
                     content=f"服务 {service_name}(PID:{pid_text}) CPU 使用 {cpu_val}%，超过阈值 {cpu_threshold}%",
+                    ip=svc.get("report_ip"),
+                    application_id=svc.get("application_id"),
+                    server_id=svc.get("server_id"),
+                    instance_id=svc.get("instance_id"),
+                    alarm_dimension="service",
                 )
                 reported.append({
                     "type": "cpu",
@@ -616,9 +678,14 @@ def check_and_report_alarms() -> List[Dict]:
             if can_report_alarm(pid, ALARM_TYPE_MEMORY):
                 report_alarm(
                     alarm_type=ALARM_TYPE_MEMORY,
-                    service_name=service_name,
+                    service_name=svc.get("report_service_name") or service_name,
                     alarm_name=f"{service_name} 内存告警",
                     content=f"服务 {service_name}(PID:{pid_text}) 内存使用 {mem_val}MB，超过阈值 {memory_threshold_mb}MB",
+                    ip=svc.get("report_ip"),
+                    application_id=svc.get("application_id"),
+                    server_id=svc.get("server_id"),
+                    instance_id=svc.get("instance_id"),
+                    alarm_dimension="service",
                 )
                 reported.append({
                     "type": "memory",
@@ -636,9 +703,14 @@ def check_and_report_alarms() -> List[Dict]:
             if can_report_alarm(pid, ALARM_TYPE_IO):
                 report_alarm(
                     alarm_type=ALARM_TYPE_IO,
-                    service_name=service_name,
+                    service_name=svc.get("report_service_name") or service_name,
                     alarm_name=f"{service_name} IO告警",
                     content=f"服务 {service_name}(PID:{pid_text}) IO 使用 {io_val}MB，超过阈值 {io_threshold}MB",
+                    ip=svc.get("report_ip"),
+                    application_id=svc.get("application_id"),
+                    server_id=svc.get("server_id"),
+                    instance_id=svc.get("instance_id"),
+                    alarm_dimension="service",
                 )
                 reported.append({
                     "type": "io",

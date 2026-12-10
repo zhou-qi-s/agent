@@ -1,49 +1,32 @@
 """
 升级服务任务模块
 
-完整流程：版本比对 → 校验缓存区已下载版本 → 停止旧版本 → 安装 → 启动（**不再下载**）
+完整流程：校验目标缓存包 → 停止数据库当前安装版本 → 安装目标版本 → 启动 → 回写 current_installed。
 
-缓存区/运行区分离后：
-    · 版本来源   → state/config.yaml 的 version 字段（原为 {component}/version 文件）
-    · 组件定位   → 运行区 {server.apps}/{service_name}/
-    · 升级动作   → **不再下载**：升级入口只允许选缓存区里已下载的版本，
-                   这里校验 `{download}/{service_name}/{版本}/` 存在后，
-                   由 install 阶段重建 current 软链接指向该版本（包已在节点上）
-    · 回滚动作   → **仅把 current 软链接指回旧版本**，其余文件共用无需动
-                   （新版本内容保留在缓存区，可再次升级时复用）
-
-说明：app/bin/config 三个软链接指向 `current/xxx`，因此改 current 的指向
-即可整体切换版本；子任务（download/install/start）均已完成运行区适配。
+普通应用不再使用运行区：
+    · 旧版本唯一来源：SQLite agent_app_state 中 current_installed=1 的记录
+    · 旧版本停止脚本/受控 PID：优先取同条记录里的安装回执路径
+    · 新版本来源：节点缓存区已下载版本（升级不下载）
+    · 成功后由 install_task 把目标版本置为 current_installed=1
+    · 失败时恢复旧版本为 current_installed=1，并按需重启旧版本
 """
 
 import logging
 import os
-import shutil
 import subprocess
 import traceback
 from typing import Any, Dict, List, Optional
 
-from utils.app_path import (
-    find_apps_component_dir,
-    find_cache_version_dir,
-    read_state,
-    write_state,
-    read_state_pids,
-    filter_alive_pids,
-    refresh_state_pids,
-    link_to_current,
-    list_cache_versions,
-    resolve_bin_dir,
-    build_script_env,
-)
+from utils.app_path import find_cache_version_dir, list_cache_versions, normalize_pid_list
 from utils.config_loader import load_config
+from core import app_state_store
 from core.task_utils.install import install_task
 from core.task_utils.start import start_task
+from core.task_utils.stop import stop_task
 
 # ── 全局配置 ──
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
 
 
 # =============================================================================
@@ -90,6 +73,29 @@ def _task_success(result: Dict[str, Any]) -> bool:
 
 def _task_message(result: Dict[str, Any]) -> str:
     return str(result.get("message", "") or "")
+
+
+def _has_live_controlled_pid(current: Optional[Dict[str, Any]]) -> bool:
+    """当前安装记录的 pid_file 中是否还有存活进程。"""
+    if not current:
+        return False
+    pid_file = str(current.get("pid_file") or "").strip()
+    if not pid_file or not os.path.isfile(pid_file):
+        return False
+    try:
+        with open(pid_file, "r", encoding="utf-8") as f:
+            pids = normalize_pid_list(f.read())
+    except OSError:
+        return False
+    for pid in pids:
+        if os.name == "nt":
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except (OSError, ProcessLookupError):
+            continue
+    return False
 
 
 # =============================================================================
@@ -238,50 +244,22 @@ def _rollback(
     was_running: bool,
     timeout: int,
 ) -> List[str]:
-    """
-    回滚升级操作。
-
-    缓存区/运行区分离后，回滚极其轻量：
-        ① 把运行区 current 软链接**指回旧版本**（核心动作，其余文件共用无需动）
-        ② 恢复 state/config.yaml 的 version 字段
-        ③ 若旧进程升级前在运行，则重新启动
-
-    **不再删除新版本目录** —— 新版本内容与旧版本平级共存在缓存区，
-    以后想再升级可直接复用，无需重新下载。
-
-    返回回滚步骤描述列表。
-    """
+    """回滚到数据库里的旧当前安装版本，不操作运行区软链接。"""
     rollback_steps: List[str] = []
 
     if not current_version:
         rollback_steps.append("无旧版本可回滚")
         return rollback_steps
 
-    # 1. 把 current 软链接指回旧版本（app/bin/config 无需重建，它们指向 current/xxx）
-    relink = link_to_current(service_name, current_version)
-    if relink.get("ok"):
-        msg = f"current 软链接已回滚到旧版本: {current_version}"
-        logging.info("[upgrade_task][rollback] %s", msg)
-    else:
-        msg = f"回滚软链接失败: {relink.get('error')}"
+    try:
+        app_state_store.restore_installed(service_name, current_version)
+        rollback_steps.append(f"数据库当前安装版本已恢复为: {current_version}")
+        logging.info("[upgrade_task][rollback] %s", rollback_steps[-1])
+    except Exception as e:
+        msg = f"恢复数据库当前安装版本失败: {e}"
         logging.error("[upgrade_task][rollback] %s", msg)
-    rollback_steps.append(msg)
-
-    # 2. 恢复运行状态中的版本号
-    state = read_state(service_name)
-    if state:
-        state["version"] = current_version
-        if write_state(service_name, state):
-            msg = f"运行状态 version 已恢复为: {current_version}"
-            logging.info("[upgrade_task][rollback] %s", msg)
-        else:
-            msg = "运行状态写入失败"
-            logging.warning("[upgrade_task][rollback] %s", msg)
         rollback_steps.append(msg)
-    else:
-        rollback_steps.append("运行状态文件不存在，跳过版本号恢复")
 
-    # 3. 如果旧进程之前是运行的，重新启动
     if was_running:
         start_result = start_task({
             "task_id": "rollback-start",
@@ -296,7 +274,7 @@ def _rollback(
             logging.error("[upgrade_task][rollback] %s", msg)
         rollback_steps.append(msg)
     else:
-        rollback_steps.append("旧版本未运行，无需重启")
+        rollback_steps.append("旧版本升级前未运行，无需重启")
 
     return rollback_steps
 
@@ -306,45 +284,21 @@ def _rollback(
 # =============================================================================
 
 def upgrade_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -> Dict[str, Any]:
-    """
-    升级服务任务（版本比对 → 校验缓存区已下载版本 → 停止旧版 → 安装 → 启动；**不再下载**）。
+    """按数据库当前安装版本执行升级：校验目标包 → 停旧 → 装新 → 启新 → 失败回滚。
 
-    参数:
-        - task_id:      任务ID（必填）
-        - service_name: 服务名称（必填），同时也是组件目录名
-        - version:      新版本号（必填，必须已在缓存区下载过）
-        - download_url / file_suffix: 兼容保留，不再使用
-
-    流程:
-        1. 从运行区 state/config.yaml 读取当前版本
-        2. 校验参数（task_id / service_name / version 必填；download_url 已不再需要）
-        3. 若当前版本 == 新版本 → 返回 "该版本正在使用"
-        4. **先校验该版本已在缓存区**（未下载则直接报错返回，此时旧服务未被动过）
-        5. 若当前版本不同，停止旧版本:
-           a. 依 state 的存活 pids 判断是否在运行 → 执行运行区 bin/stop.sh
-           b. 校验进程已销毁 → 清空运行状态
-        6. 安装（rebuild current 软链接指向新版本）
-        7. 启动新版本
-        8. 任一步失败 → 回滚（current 切回旧版本，并尝试恢复运行）
-
-    版本切换只重建 current 软链接，app/bin/config 保持共用。
+    旧版本唯一来源是 current_installed=1 的记录；停止脚本和受控 PID 来自该记录的回执。
+    新版本必须已在节点缓存区下载。升级不下载、不碰运行区软链接。
     """
     task_id = str(parameters.get("task_id", "") or "").strip()
     service_name = str(parameters.get("service_name", "") or "").strip()
-    download_url = str(parameters.get("download_url", "") or "").strip()
-    file_suffix = str(parameters.get("file_suffix", "") or "").strip()
-    version = str(parameters.get("version", "") or "").strip()
-    # 平台应用记录 ID（下载成功后写入新版目录的 config/app.yaml）
-    app_id = str(parameters.get("app_id", "") or "").strip()
+    new_version = str(parameters.get("version", "") or "").strip()
+    sub_dir = str(parameters.get("sub_dir", "") or "").strip()
 
-    # ── 参数校验 ──
-    # 注意：升级不再下载（直接用缓存区已下载的版本），
-    # 所以 download_url / file_suffix 不再是必填（兼容旧调用，传了也不使用）。
     missing: List[str] = []
     for key, val in [
         ("task_id", task_id),
         ("service_name", service_name),
-        ("version", version),
+        ("version", new_version),
     ]:
         if not val:
             missing.append(key)
@@ -362,34 +316,19 @@ def upgrade_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
             error_message="server.download 未配置",
         )
 
-    if not _APPS_BASE:
+    # ── 旧版本唯一来源：数据库 current_installed=1 ──
+    current = app_state_store.get_current_installed(service_name)
+    if not current:
         return _build_result(
-            task_id, False, "config.yaml 中未配置 server.apps 运行区路径",
-            error_type="ConfigMissing",
-            error_message="server.apps 未配置",
+            task_id, False, f"本地状态表中没有应用 {service_name} 的当前安装版本",
+            data={"service_name": service_name, "new_version": new_version},
+            error_type="CurrentInstalledNotFound",
+            error_message="请先下载并安装一个版本，升级需要当前安装版本",
         )
 
-    # ── 运行区组件目录 ──
-    component_dir = find_apps_component_dir(service_name)
-    steps: List[Dict[str, Any]] = []
-
-    if not component_dir:
-        return _build_result(
-            task_id, False,
-            f"运行区组件不存在: {os.path.join(_APPS_BASE, service_name)}",
-            data={"service_name": service_name, "apps_dir": _APPS_BASE},
-            error_type="AppsComponentNotFound",
-            error_message=f"运行区未找到组件 {service_name}，请先执行安装任务",
-        )
-
-    # ── 新版本号来自任务参数 version（必填，缺失已在上方校验拦截）──
-    new_version = version
-
-    # ── Step 1: 读取当前版本（来自运行状态文件），比对 ──
-    state = read_state(service_name)
-    current_version = str(state.get("version", "") or "").strip()
-
-    logging.info("[upgrade_task] 当前版本: %s, 新版本: %s", current_version or "(无)", new_version)
+    current_version = str(current.get("version") or "").strip()
+    logging.info("[upgrade_task] 当前安装版本: %s, 新版本: %s",
+                 current_version or "(无)", new_version)
 
     if current_version == new_version:
         return _build_result(
@@ -398,182 +337,116 @@ def upgrade_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
                 "status": "already_uptodate",
                 "service_name": service_name,
                 "version": current_version,
-                "component_dir": component_dir,
             },
         )
 
-    # ── Step 2: 校验「缓存区已下载的版本」（不下载）──
-    # 升级入口（平台侧）只允许选节点缓存区里已下载的版本，所以这里只校验目录存在：
-    # 存在 → 继续（Step 3 停旧版 → Step 4 安装）；不存在 → 直接报错，不再自动下载。
-    # ★ 必须放在「停止旧版本」之前：校验失败时旧服务还没被动过，
-    #   不会出现"把旧版本停了、才发现新版本没下载"导致服务停在那儿起不来的情况。
-    cache_version_dir = find_cache_version_dir(service_name, new_version)
+    # ── 先校验目标缓存包，避免停了旧服务才发现新版本没下载 ──
+    cache_version_dir = find_cache_version_dir(service_name, new_version, sub_dir)
     if not cache_version_dir:
         available = list_cache_versions(service_name)
-        steps.append({
-            "step": "check_cache",
-            "success": False,
-            "message": f"缓存区未找到版本 {new_version}",
-        })
         return _build_result(
-            task_id, False,
-            f"版本 {new_version} 未下载到节点，请先执行「下载」任务",
-            data={
-                "service_name": service_name,
-                "current_version": current_version,
-                "new_version": new_version,
-                "available_versions": available,
-                "steps": steps,
-            },
+            task_id, False, f"版本 {new_version} 未下载到节点，请先执行「下载」任务",
+            data={"service_name": service_name, "current_version": current_version,
+                  "new_version": new_version, "available_versions": available},
             error_type="VersionNotDownloaded",
             error_message=f"缓存区中未找到版本 {new_version}，已下载的版本: {available or '无'}",
         )
-    steps.append({
-        "step": "check_cache",
-        "success": True,
+
+    steps: List[Dict[str, Any]] = [{
+        "step": "check_cache", "success": True,
         "message": f"使用缓存区已下载版本（跳过下载）: {cache_version_dir}",
-    })
-    logging.info("[upgrade_task] 跳过下载，直接安装缓存区版本: %s", cache_version_dir)
+    }]
 
-    # ── Step 3: 停止旧版本服务 ──
-    # 判据与 stop_task 一致：state.runtime 为真且存在存活进程
-    was_running = False   # 回滚标记：旧进程是否原本在运行
-    if current_version:
-        alive_pids = filter_alive_pids(read_state_pids(service_name), service_name)
-        pid_before = ",".join(str(p) for p in alive_pids)
-
-        if alive_pids:
-            # 执行停止脚本：优先按安装回执的实际安装位置（{install_path}/bin），
-            # 没有回执回落运行区 bin/（指向 current/bin 的软链接）
-            ext = ".bat" if os.name == "nt" else ".sh"
-            bin_dir = resolve_bin_dir(service_name, os.path.join(component_dir, "bin"))
-            stop_script = os.path.join(bin_dir, f"stop{ext}")
-
-            if not os.path.isfile(stop_script):
-                return _build_result(
-                    task_id, False,
-                    f"停止脚本不存在，无法停止运行中的旧版本 {current_version}: {stop_script}",
-                    data={"service_name": service_name,
-                          "current_version": current_version,
-                          "new_version": new_version,
-                          "pids": alive_pids, "steps": steps},
-                    error_type="StopScriptNotFound",
-                    error_message=f"停止脚本不存在: {stop_script}",
-                )
-
-            logging.info("[upgrade_task] 执行停止脚本: %s", stop_script)
-            stop_exec = _execute_script(stop_script, bin_dir, min(timeout, 60),
-                                        env=build_script_env(service_name, current_version))
-            logging.info(
-                "[upgrade_task] 停止脚本执行完成, exit_code=%s, stdout=%s, stderr=%s",
-                stop_exec["exit_code"], stop_exec.get("stdout", ""), stop_exec.get("stderr", ""),
-            )
-            steps.append({
-                "step": "stop_old",
-                "success": stop_exec["success"],
-                "message": "停止旧版本服务" + ("成功" if stop_exec["success"] else f"失败 (exit_code={stop_exec['exit_code']})"),
-                "data": {"pid_before": pid_before,
-                         "exit_code": stop_exec["exit_code"],
-                         "stdout": stop_exec.get("stdout", ""),
-                         "stderr": stop_exec.get("stderr", "")},
-            })
-
-            # ── 校验进程是否已销毁（多 PID 逐一检查，starttime 防 PID 复用误判）──
-            pid_start_ticks = {p: _get_process_start_ticks(p) for p in alive_pids}
-            still_alive = [str(p) for p in alive_pids
-                           if _process_exists(p, pid_start_ticks.get(p))]
-            if still_alive:
-                return _build_result(
-                    task_id, False, f"停止旧版本失败: 进程 {', '.join(still_alive)} 仍然存活",
-                    data={"service_name": service_name,
-                          "current_version": current_version,
-                          "new_version": new_version,
-                          "pids": alive_pids, "process_still_alive": True,
-                          "steps": steps},
-                    error_type="ProcessStillAlive",
-                    error_message=f"PID {', '.join(still_alive)} 进程仍然存活，无法升级",
-                )
-
-            logging.info("[upgrade_task] 旧进程 %s 已销毁", pid_before)
-            was_running = True   # 标记旧进程曾运行，回滚时需要重启
-
-            # 清空运行状态（pids/processes 清空，runtime 置 false）
-            refresh_state_pids(service_name, [], [])
-        else:
-            logging.info("[upgrade_task] 无存活进程，旧版本未运行，跳过停止步骤")
-            steps.append({
-                "step": "stop_old",
-                "success": True,
-                "message": "旧版本未运行，跳过停止",
-            })
-    else:
-        logging.info("[upgrade_task] 无当前版本，首次安装，跳过停止步骤")
+    # ── 停旧版本：stop_task 只认 current_installed=1 的记录和它的安装回执 ──
+    was_running = (
+        app_state_store.normalize_status(current.get("runtime_status"))
+        == app_state_store.STATUS_RUNNING
+        or _has_live_controlled_pid(current)
+    )
+    if was_running:
+        logging.info("[upgrade_task] 停止当前安装版本 %s", current_version)
+        stop_result = stop_task({
+            "task_id": f"{task_id}-stop",
+            "service_name": service_name,
+            "sub_dir": sub_dir,
+        }, retry=0, timeout=min(timeout, 60))
         steps.append({
             "step": "stop_old",
-            "success": True,
-            "message": "无旧版本，跳过停止",
+            "success": _task_success(stop_result),
+            "message": _task_message(stop_result),
+            "data": stop_result.get("data", {}),
+        })
+        if not _task_success(stop_result):
+            rollback_info = _rollback(service_name, current_version, new_version, True, timeout)
+            return _build_result(
+                task_id, False, f"停止旧版本失败，已回滚: {_task_message(stop_result)}",
+                data={"service_name": service_name, "current_version": current_version,
+                      "new_version": new_version, "steps": steps, "rollback": rollback_info},
+                error_type="UpgradeStopFailed",
+                error_message=_task_message(stop_result),
+            )
+    else:
+        steps.append({
+            "step": "stop_old", "success": True,
+            "message": "旧版本未运行，跳过停止",
         })
 
-    # ── Step 4: 安装新版本 ──
-    # install 会重建 current 软链接指向新版本（app/bin/config 保持共存共用）
-    logging.info("[upgrade_task] 开始安装新版本")
-    install_result = install_task({
+    # ── 安装新版本：install_task 成功后会把新版本置为 current_installed=1 ──
+    logging.info("[upgrade_task] 开始安装新版本 %s", new_version)
+    software_id = str(parameters.get("softwareId") or parameters.get("software_id")
+                      or app_state_store.find_software_id_by_version(service_name, new_version)
+                      or service_name).strip()
+    install_params: Dict[str, Any] = {
         "task_id": task_id,
-        "file_name": service_name,
+        "service_name": service_name,
+        "file_name": software_id,
         "version": new_version,
-    }, retry=retry, timeout=timeout)
-
-    install_ok = _task_success(install_result)
+        "sub_dir": sub_dir,
+    }
+    for _key in ("install_scripts", "execute_script", "app_id", "softwareId",
+                 "software_id", "application_id", "app_type"):
+        if _key in parameters and parameters[_key] is not None:
+            install_params[_key] = parameters[_key]
+    install_result = install_task(install_params, retry=retry, timeout=timeout)
     steps.append({
         "step": "install",
-        "success": install_ok,
+        "success": _task_success(install_result),
         "message": _task_message(install_result),
         "data": install_result.get("data", {}),
     })
 
-    if not install_ok:
+    if not _task_success(install_result):
         rollback_info = _rollback(service_name, current_version, new_version, was_running, timeout)
         return _build_result(
             task_id, False, f"安装新版本失败，已回滚: {_task_message(install_result)}",
-            data={
-                "service_name": service_name,
-                "current_version": current_version,
-                "new_version": new_version,
-                "steps": steps,
-                "rollback": rollback_info,
-            },
+            data={"service_name": service_name, "current_version": current_version,
+                  "new_version": new_version, "steps": steps, "rollback": rollback_info},
             error_type="UpgradeInstallFailed",
             error_message=_task_message(install_result),
         )
 
-    # ── Step 5: 启动新版本（start_task 从运行区 bin/ 读取脚本）──
-    logging.info("[upgrade_task] 启动新版本服务")
+    # ── 启动新版本：start_task 只启动 current_installed=1 的版本 ──
+    logging.info("[upgrade_task] 启动新版本 %s", new_version)
     start_result = start_task({
         "task_id": task_id,
         "service_name": service_name,
         "version": new_version,
+        "sub_dir": sub_dir,
     }, retry=retry, timeout=timeout)
-
-    start_ok = _task_success(start_result)
     start_data = start_result.get("data", {})
     steps.append({
         "step": "start",
-        "success": start_ok,
+        "success": _task_success(start_result),
         "message": _task_message(start_result),
         "data": start_data,
     })
 
-    if not start_ok:
+    if not _task_success(start_result):
         rollback_info = _rollback(service_name, current_version, new_version, was_running, timeout)
         return _build_result(
             task_id, False, f"启动新版本失败，已回滚: {_task_message(start_result)}",
-            data={
-                "service_name": service_name,
-                "current_version": current_version,
-                "new_version": new_version,
-                "steps": steps,
-                "rollback": rollback_info,
-            },
+            data={"service_name": service_name, "current_version": current_version,
+                  "new_version": new_version, "steps": steps, "rollback": rollback_info},
             error_type="UpgradeStartFailed",
             error_message=_task_message(start_result),
         )
@@ -583,9 +456,7 @@ def upgrade_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
         "service_name": service_name,
         "old_version": current_version,
         "new_version": new_version,
-        "component_dir": component_dir,
         "pid": start_data.get("pid", ""),
-        # 升级会重跑 install.sh，实际安装位置可能变化；随回报带给平台刷新实例 INSTALL_PATH
         "work_dir": install_result.get("data", {}).get("work_dir", ""),
         "steps": steps,
     })

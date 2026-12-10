@@ -1,29 +1,13 @@
 """
 安装任务模块
 
-职责：把「缓存区」中已下载的指定版本部署到「运行区」（软链接结构），
-写入运行状态，再执行包内的 bin/install.sh。
+职责：执行已下载版本目录中的 bin/install.sh。
 
-缓存区（server.download）：应用包下载、解压后的原始内容，可随时清理重下
-    {download}/{app_name}/{version}/{app,bin,config}
+版本目录（server.download）：
+    {download}/{file_name}/{version}/{app,bin,config}
 
-运行区（server.apps）：实际运行位置，子目录以软链接指向缓存区
-    {apps}/{app_name}/
-        ├── state/config.yaml      运行状态（pid / name / runtime / version）
-        ├── current -> {download}/{app_name}/{version}
-        ├── app     -> current/app
-        ├── bin     -> current/bin
-        └── config  -> current/config
-
-处理流程：
-    1. 校验参数（version 必传）
-    2. 在缓存区查找 {download}/{file_name}/{version}/ 版本目录，
-       不存在则结束（区分「应用目录都没有」与「版本缺失」）
-    3. 检查运行区：runtime=true 表示正在运行 → 拒绝安装；
-       否则清空残留 pid
-    4. 建立/切换软链接（current 指向该版本）并校验可解析
-    5. 写入运行状态（version 更新为本次传入值，runtime=false）
-    6. 执行运行区的 bin/install.sh
+不再使用 server.apps 运行区，不建立软链接，也不写 state/config.yaml。
+安装状态只写入 Agent 本地 SQLite 的 agent_app_state.install_status。
 """
 
 import logging
@@ -31,24 +15,20 @@ import os
 import traceback
 from typing import Any, Dict, Optional
 
+import yaml
+
+from core import app_state_store
 from core.executor.shell import Shell
+from core.task_utils.install_script import InstallScriptError, prepare_script_execution
 from utils.config_loader import load_config
 from utils.app_path import (
     find_cache_version_dir,
     list_cache_versions,
-    find_apps_component_dir,
-    get_state_dir,
-    read_state,
-    write_state,
-    is_running,
-    link_to_current,
-    verify_links,
 )
 
 # ── 全局配置 ──
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
 
 # ── 结果构建 ──
 
@@ -94,6 +74,31 @@ def _find_install_script(version_dir: str) -> Optional[str]:
     return None
 
 
+def _read_install_receipt(version_dir: str) -> Dict[str, str]:
+    """读取脚本写入 version_dir/state/manifest.yaml 的安装回执。
+
+    脚本可以把应用安装到任意目录，Agent 不再建立运行区；实际路径由脚本回执提供。
+    没有回执时按包内默认结构返回空串，由调用方回落到版本目录。
+    """
+    manifest = os.path.join(version_dir, "state", "manifest.yaml")
+    if not os.path.isfile(manifest):
+        manifest = os.path.join(version_dir, "config", "manifest.yaml")
+    if not os.path.isfile(manifest):
+        return {}
+    try:
+        with open(manifest, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except Exception as e:
+        logging.warning("[安装任务] 读取安装回执失败: %s -> %s", manifest, e)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    result = {}
+    for key in ("install_path", "start_script", "stop_script", "uninstall_script", "pid_file"):
+        result[key] = str(data.get(key) or "").strip()
+    return result
+
+
 # ── 主入口 ──
 
 def install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -> Dict[str, Any]:
@@ -113,6 +118,10 @@ def install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
     task_id = str(parameters.get("task_id", "") or "").strip()
     file_name = str(parameters.get("file_name", "") or "").strip()
     version = str(parameters.get("version", "") or "").strip()
+    service_name = str(parameters.get("service_name", "") or "").strip() or file_name
+    software_id = str(parameters.get("softwareId") or parameters.get("software_id")
+                       or parameters.get("file_name") or "").strip()
+    sub_dir = str(parameters.get("sub_dir", "") or "").strip()
 
     # ── 参数校验 ──
     if not task_id:
@@ -153,10 +162,10 @@ def install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
     # ── 第一步：在下载（缓存）目录下查找该应用「指定版本」的目录 ──
     # 目标路径：{server.download}/{file_name}/{version}/
     # 查找逻辑抽到 utils/app_path.py，其他任务模块（start/stop/upgrade 等）可复用。
-    version_dir = find_cache_version_dir(file_name, version)
+    version_dir = find_cache_version_dir(service_name, version, sub_dir)
     if not version_dir:
-        expected = os.path.join(base_path, file_name, version)
-        component_dir = os.path.join(base_path, file_name)
+        expected = os.path.join(base_path, sub_dir, service_name, software_id)
+        component_dir = os.path.join(base_path, sub_dir, service_name)
         logging.error(f"[安装任务] 版本目录不存在: {expected}")
         # 区分「应用目录都没有」与「应用在但版本缺失」，便于排查
         if not os.path.isdir(component_dir):
@@ -169,7 +178,7 @@ def install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
                 error_type="ComponentDirNotFound",
                 error_message=f"下载目录下未找到应用 {file_name}，请先执行下载任务",
             )
-        available = list_cache_versions(file_name)
+        available = list_cache_versions(service_name, sub_dir)
         return _build_result(
             task_id,
             False,
@@ -182,103 +191,42 @@ def install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
                            f"已下载的版本: {available or '无'}"),
         )
     component_dir = os.path.dirname(version_dir)
-    logging.info(f"[安装任务] 组件目录: {component_dir}, 版本目录: {version_dir}")
+    logging.info(f"[安装任务] 缓存版本目录: {version_dir}")
 
-    # ── 第二步：检查运行区是否已有该应用，且在运行则拒绝安装 ──
-    apps_component_dir = find_apps_component_dir(file_name)
-    if apps_component_dir:
-        state = read_state(file_name)
-        logging.info(f"[安装任务] 检测到运行区已存在: {apps_component_dir}, 状态={state}")
+    # ★运行区概念已移除：不建软链接、不写 state/config.yaml、不检查 runtime。
+    # 安装就是直接在已下载版本目录执行 bin/install.sh（或页面指定/编辑的脚本）。
+    app_dir = version_dir
 
-        if is_running(file_name):
-            running_ver = state.get("version", "")
-            running_pids = state.get("pids", [])
-            logging.error(
-                f"[安装任务] 应用正在运行，拒绝安装: version={running_ver} pids={running_pids}"
-            )
-            return _build_result(
-                task_id,
-                False,
-                f"应用正在运行 (version={running_ver}, pids={running_pids})，请先停止后再安装",
-                data={"file_name": file_name, "app_dir": apps_component_dir,
-                      "running_version": running_ver, "pids": running_pids},
-                error_type="ServiceRunning",
-                error_message="该应用当前处于运行状态，无法执行安装",
-            )
-
-        # 未运行：清空残留的 pids / processes（保留其余字段，稍后统一覆写 version）
-        if state.get("pids") or state.get("pid"):
-            logging.info(f"[安装任务] 应用未运行，清空残留进程记录: {state.get('pids')}")
-        state["pids"] = []
-        state["processes"] = []
-        state.pop("pid", None)
-    else:
-        logging.info(f"[安装任务] 运行区尚无该应用，将新建: {file_name}")
-        state = {"pids": [], "processes": []}
-
-    # ── 第三步：建立/切换运行区软链接，指向该版本 ──
-    # （目标版本目录已在第一步校验存在，此处直接建链）
-    link_result = link_to_current(file_name, version, _DOWNLOAD_BASE, _APPS_BASE)
-    if not link_result["ok"]:
+    try:
+        # 页面编辑内容仅在本次任务生效；缓存包原脚本保持不变。
+        workspace = prepare_script_execution(
+            app_dir,
+            parameters.get("install_scripts"),
+            parameters.get("execute_script"),
+        )
+        script_path = workspace.script_path
+    except InstallScriptError as e:
         return _build_result(
             task_id,
             False,
-            link_result["error"],
-            data={"file_name": file_name, "version": version,
-                  "apps_dir": _APPS_BASE},
-            error_type="LinkFailed",
-            error_message=link_result["error"],
+            f"安装脚本参数不合法: {e}",
+            data={"component_dir": component_dir, "version": version},
+            error_type="InvalidInstallScript",
+            error_message=str(e),
         )
 
-    app_dir = link_result["app_dir"]
-    logging.info(f"[安装任务] 软链接建立完成: {app_dir}")
-
-    # ── 第四步：校验软链接可解析（防缓存区被清理后残留断链） ──
-    broken = verify_links(file_name)
-    if broken:
-        return _build_result(
-            task_id,
-            False,
-            f"运行区存在失效软链接: {', '.join(broken)}",
-            data={"file_name": file_name, "version": version,
-                  "app_dir": app_dir, "broken_links": broken},
-            error_type="BrokenSymlink",
-            error_message="软链接目标不存在，缓存区可能已被清理，请重新下载",
-        )
-
-    # ── 第五步：写入运行状态（version 更新为本次传入的版本） ──
-    state.update({
-        "pids": state.get("pids", []) or [],
-        "processes": state.get("processes", []) or [],
-        "name": file_name,
-        "runtime": False,
-        "version": version,
-    })
-    state.pop("pid", None)
-    if not write_state(file_name, state):
-        return _build_result(
-            task_id,
-            False,
-            "写入运行状态文件失败",
-            data={"file_name": file_name, "version": version, "app_dir": app_dir},
-            error_type="StateWriteError",
-            error_message="无法写入 state/config.yaml",
-        )
-    logging.info(f"[安装任务] 运行状态已更新: {state}")
-
-    # ── 定位安装脚本（运行区，经软链接访问） ──
-    # 从运行区寻址，使脚本内 $(dirname $0)/.. 落在运行区，
-    # 与运行时 bin/app/config 的访问路径一致。
-    script_path = _find_install_script(app_dir)
     if script_path is None:
+        workspace.cleanup()
         bin_dir = os.path.join(app_dir, "bin")
+        execute_script = str(parameters.get("execute_script") or "install.sh").strip()
         return _build_result(
             task_id,
             False,
-            f"未找到安装脚本: {bin_dir}/install.sh",
-            data={"component_dir": component_dir, "version": version, "bin_dir": bin_dir},
+            f"未找到安装脚本: {bin_dir}/{execute_script}",
+            data={"component_dir": component_dir, "version": version,
+                  "bin_dir": bin_dir, "execute_script": execute_script},
             error_type="InstallScriptNotFound",
-            error_message=f"未在 {bin_dir} 中找到 install.sh",
+            error_message=f"未在 {bin_dir} 中找到 {execute_script}",
         )
 
     logging.info(f"[安装任务] 定位到安装脚本: {script_path}")
@@ -289,15 +237,12 @@ def install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
     #   也与《应用包上传说明》4.2 的要求一致（脚本用 $INSTALL_PATH 定位安装位置）。
     #   默认值 = 运行区组件目录 {server.apps}/{应用名}（脚本可用它、也可自己改到别处）。
     #   ★不下发时按文档写的脚本会把文件落到根目录（/runtime、/t8proc），属高危问题。
-    state_dir = get_state_dir(file_name) or ""
     script_env = {
-        "APP_NAME": file_name,
+        "APP_NAME": service_name,
         "VERSION": version,
+        "INSTALL_PATH": app_dir,
+        "AGENT_STATE_DIR": os.path.join(app_dir, "state"),
     }
-    if state_dir:
-        script_env["AGENT_STATE_DIR"] = state_dir
-    if app_dir:
-        script_env["INSTALL_PATH"] = app_dir
 
     # ── 执行安装脚本 ──
     # leave_on_timeout=True：脚本超时未退出不杀（可能在前台常驻），转后台观察，
@@ -311,59 +256,8 @@ def install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
             leave_on_timeout=True,
             task_id=task_id,
         )
-
-        if result.success:
-            logging.info(f"[安装任务] 安装脚本执行成功: {script_path}")
-            return _build_result(
-                task_id,
-                True,
-                "安装成功",
-                data={
-                    "status": "installed",
-                    "file_name": file_name,
-                    "version": version,
-                    "script_path": script_path,
-                    "exit_code": result.code,
-                    "stdout": result.stdout,
-                },
-            )
-        elif getattr(result, "still_running", False):
-            # 挂起：Shell 层已登记，task 层会置「执行中」并安排观察补报。
-            logging.warning(f"[安装任务] 安装脚本转为后台观察: {script_path}")
-            return _build_result(
-                task_id,
-                False,
-                "安装脚本仍在执行中（已转后台观察，不会被终止）",
-                data={
-                    "status": "install_running",
-                    "file_name": file_name,
-                    "version": version,
-                    "script_path": script_path,
-                    "stdout": result.stdout,
-                },
-                error_type="ScriptStillRunning",
-                error_message=result.stderr,
-            )
-        else:
-            logging.error(f"[安装任务] 安装脚本执行失败: exit_code={result.code}, stderr={result.stderr}")
-            return _build_result(
-                task_id,
-                False,
-                f"安装脚本执行失败 (exit_code={result.code})",
-                data={
-                    "status": "install_failed",
-                    "file_name": file_name,
-                    "version": version,
-                    "script_path": script_path,
-                    "exit_code": result.code,
-                    "stdout": result.stdout,
-                    "stderr": result.stderr,
-                },
-                error_type="InstallScriptError",
-                error_message=result.stderr or f"安装脚本返回非零退出码: {result.code}",
-            )
-
     except Exception as e:
+        workspace.cleanup()
         logging.error(f"[安装任务] 安装脚本执行异常: {e}")
         return _build_result(
             task_id,
@@ -378,6 +272,84 @@ def install_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300)
             error_type=type(e).__name__,
             error_message=str(e),
             tb=traceback.format_exc(),
+        )
+    workspace.cleanup()
+
+    if result.success:
+        logging.info(f"[安装任务] 安装脚本执行成功: {script_path}")
+        receipt = _read_install_receipt(app_dir)
+        install_path = receipt.get("install_path") or app_dir
+        start_script = receipt.get("start_script") or os.path.join(install_path, "bin", "start.sh")
+        stop_script = receipt.get("stop_script") or os.path.join(install_path, "bin", "stop.sh")
+        uninstall_script = receipt.get("uninstall_script") or os.path.join(install_path, "bin", "uninstall.sh")
+        pid_file = receipt.get("pid_file") or os.path.join(install_path, "config", "pid")
+        try:
+            app_state_store.mark_installed(
+                service_name=service_name,
+                version=version,
+                software_id=software_id,
+                application_id=parameters.get("application_id"),
+                file_name=file_name,
+                app_type=parameters.get("app_type"),
+                install_path=install_path,
+                start_script=start_script,
+                stop_script=stop_script,
+                uninstall_script=uninstall_script,
+                pid_file=pid_file,
+            )
+        except Exception as e:
+            logging.warning("[安装任务] 写入 Agent 应用状态表失败: %s", e)
+        return _build_result(
+            task_id,
+            True,
+            "安装成功",
+            data={
+                "status": "installed",
+                "file_name": file_name,
+                "version": version,
+                "script_path": script_path,
+                "work_dir": install_path,
+                "install_path": install_path,
+                "start_script": start_script,
+                "stop_script": stop_script,
+                "exit_code": result.code,
+                "stdout": result.stdout,
+            },
+        )
+    elif getattr(result, "still_running", False):
+        # 挂起：Shell 层已登记，task 层会置「执行中」并安排观察补报。
+        logging.warning(f"[安装任务] 安装脚本转为后台观察: {script_path}")
+        return _build_result(
+            task_id,
+            False,
+            "安装脚本仍在执行中（已转后台观察，不会被终止）",
+            data={
+                "status": "install_running",
+                "file_name": file_name,
+                "version": version,
+                "script_path": script_path,
+                "stdout": result.stdout,
+            },
+            error_type="ScriptStillRunning",
+            error_message=result.stderr,
+        )
+    else:
+        logging.error(f"[安装任务] 安装脚本执行失败: exit_code={result.code}, stderr={result.stderr}")
+        return _build_result(
+            task_id,
+            False,
+            f"安装脚本执行失败 (exit_code={result.code})",
+            data={
+                "status": "install_failed",
+                "file_name": file_name,
+                "version": version,
+                "script_path": script_path,
+                "exit_code": result.code,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+            },
+            error_type="InstallScriptError",
+            error_message=result.stderr or f"安装脚本返回非零退出码: {result.code}",
         )
 
 

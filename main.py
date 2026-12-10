@@ -17,15 +17,18 @@ import atexit
 
 from core.heartbeat import heartbeat_loop
 from core.host_resource import host_resource_loop
-from core.helm import init_kubeconfig, sync_helm_list, install_packaged_kubeconfig
+# [临时禁用] K8s / Helm 相关初始化与同步
+# from core.helm import init_kubeconfig, sync_helm_list, install_packaged_kubeconfig
 from core.register import register_agent
 from core.task_utils import task_loop
-from core.k8s_agent import k8s_task_loop
+# [临时禁用] K8s 任务循环
+# from core.k8s_agent import k8s_task_loop
+# 进程采集与服务告警已启用；Nacos 注册/心跳继续保持禁用
 from core.process import collect_and_upload
-from core.nacos.nacos_register import get_nacos_register
-from core.nacos.nacos_heartbeat import get_nacos_heartbeat
-from core.nacos.k8s_nacos_register import k8s_nacos_register_loop
-from core.nacos.k8s_nacos_heartbeat import k8s_nacos_heartbeat_loop
+# from core.nacos.nacos_register import get_nacos_register
+# from core.nacos.nacos_heartbeat import get_nacos_heartbeat
+# from core.nacos.k8s_nacos_register import k8s_nacos_register_loop
+# from core.nacos.k8s_nacos_heartbeat import k8s_nacos_heartbeat_loop
 from utils.redis_client import init_redis
 
 
@@ -152,17 +155,17 @@ def main():
         logger.info("Agent 系统启动中...")
         logger.info("=" * 50)
 
-        # ========== 安装随包发布的 kubeconfig ==========
+        # ========== [临时禁用] 安装随包发布的 kubeconfig（K8s/Helm） ==========
         # Harbor 节点通常是独立一台机、没装 K8s，默认没有 /etc/kubernetes/admin.conf，
         # 会导致容器部署直接失败（报 k8s.download 目录不存在）。
         # 打包时已把平台那份 kubeconfig 带进包内（kubeconfig.yaml），这里按配置放到位。
-        try:
-            if install_packaged_kubeconfig():
-                logger.info("kubeconfig 已就位")
-            else:
-                logger.warning("kubeconfig 未就位（容器部署可能失败）")
-        except Exception as e:
-            logger.error(f"安装 kubeconfig 异常（不影响其它功能）: {e}")
+        # try:
+        #     if install_packaged_kubeconfig():
+        #         logger.info("kubeconfig 已就位")
+        #     else:
+        #         logger.warning("kubeconfig 未就位（容器部署可能失败）")
+        # except Exception as e:
+        #     logger.error(f"安装 kubeconfig 异常（不影响其它功能）: {e}")
 
         # ========== 启动 FastAPI API 服务 ==========
         logger.info("启动 FastAPI 管理接口...")
@@ -356,8 +359,8 @@ def main():
 
         # ========== 进程监控服务（进程上报 + Nacos 注册/心跳 + 进程资源告警） ==========
         # VIRTUAL_MACHINE 与 DISPLAY_CONSOLE 共用，任一类型启用即启动一份
-        def _start_process_monitor_services():
-            """启动进程上报、Nacos 注册/心跳、进程资源告警线程"""
+        def _start_process_monitor_services(include_nacos: bool = False):
+            """启动进程上报、进程资源告警线程；Nacos 按需启用（默认关闭）"""
             def _process_report_loop():
                 """按配置周期采集进程信息并上传到 Redis"""
                 _agent_cfg = _cfg.get('agent', {}) or {}
@@ -483,13 +486,60 @@ def main():
             alarm_thread = threading.Thread(target=_alarm_loop, daemon=True)
             alarm_thread.start()
 
-        # ========== VIRTUAL_MACHINE / DISPLAY_CONSOLE：进程上报 + Nacos 注册 + 心跳 + 告警 ==========
-        # 两个类型共用一份进程监控服务（任一类型启用即启动，避免重复启动）
+        def _start_process_alarm_services():
+            """只启动进程上报 + 运行状态清理 + 服务告警，不启动 Nacos。"""
+            def _process_report_loop():
+                _agent_cfg = _cfg.get('agent', {}) or {}
+                _process_cfg = _agent_cfg.get('process', {}) or {}
+                _report_interval = max(1, int(_process_cfg.get('upload', _cfg.get('upload_interval', 10)) or 10))
+                while True:
+                    t0 = time.time()
+                    try:
+                        collect_and_upload(expire=300)
+                        logger.debug("进程信息已上报至 Redis")
+                    except Exception as e:
+                        logger.warning(f"进程信息上报异常: {e}")
+                    elapsed = time.time() - t0
+                    time.sleep(max(1, _report_interval - elapsed))
+
+            def _runtime_state_clean_loop():
+                from core.process import clean_dead_runtimes
+                while True:
+                    try:
+                        clean_dead_runtimes()
+                    except Exception as e:
+                        logger.warning(f"运行状态兜底检查异常: {e}")
+                    time.sleep(60)
+
+            def _alarm_loop():
+                from core.alarm.alarm import check_and_report_alarms
+                while True:
+                    try:
+                        result = check_and_report_alarms()
+                        if result:
+                            logger.warning(f"告警检测完成: 触发 {len(result)} 条告警")
+                        else:
+                            logger.debug("告警检测完成: 无告警")
+                    except Exception as e:
+                        logger.warning(f"告警检测异常: {e}")
+                    time.sleep(30)
+
+            logger.info("启动进程信息上报线程（每 10 秒）...")
+            threading.Thread(target=_process_report_loop, daemon=True).start()
+            logger.info("启动运行状态兜底校验线程（每 60 秒）...")
+            threading.Thread(target=_runtime_state_clean_loop, daemon=True).start()
+            logger.info("启动告警检测线程（每 30 秒）...")
+            threading.Thread(target=_alarm_loop, daemon=True).start()
+
+        # ========== VIRTUAL_MACHINE / DISPLAY_CONSOLE：进程上报 + 服务告警 ==========
+        # 两个类型共用一份进程采集服务；Nacos 注册/心跳保持禁用。
         if "VIRTUAL_MACHINE" in _ENABLED_TYPES or "DISPLAY_CONSOLE" in _ENABLED_TYPES:
-            _start_process_monitor_services()
+            _start_process_alarm_services()
 
         # ========== DISPLAY_CONSOLE：显控台进程巡检（每 10 秒写入 PID 文件） ==========
-        if "DISPLAY_CONSOLE" in _ENABLED_TYPES:
+        # [临时禁用] 显控台进程巡检（xkt 任务本身仍保留）
+        # if "DISPLAY_CONSOLE" in _ENABLED_TYPES:
+        if False:
             from core.xkt.process_check import xkt_check_loop
 
             logger.info("启动显控台进程巡检线程（每 10 秒）...")
@@ -501,7 +551,9 @@ def main():
             # 说明：显控台资源巡检（xkt_resource_monitor_loop）已按要求移除，不再启动。
 
         # ========== HARBOR：检测本机 Harbor 仓库 + Helm 同步 ==========
-        if "HARBOR" in _ENABLED_TYPES:
+        # [临时禁用] HARBOR 节点类型已下线
+        # if "HARBOR" in _ENABLED_TYPES:
+        if False:
             # 检测本机 Harbor 仓库是否运行（检查配置端口是否监听）
             def _check_harbor_running() -> bool:
                 import socket as _socket
@@ -568,13 +620,17 @@ def main():
                 logger.info("KUBERNETES 已启用，Harbor 任务将由 K8s 任务循环统一处理")
 
         # ========== KUBERNETES：K8s 任务处理 ==========
-        if "KUBERNETES" in _ENABLED_TYPES:
+        # [临时禁用] KUBERNETES 节点类型已下线
+        # if "KUBERNETES" in _ENABLED_TYPES:
+        if False:
             logger.info("启动 K8s 任务处理线程...")
             k8s_thread = threading.Thread(target=k8s_task_loop, kwargs={"timeout": 10}, daemon=True)
             k8s_thread.start()
 
         # ========== CONTAINER：K8s 容器 Nacos 注册 + 心跳 + 告警 ==========
-        if "CONTAINER" in _ENABLED_TYPES:
+        # [临时禁用] CONTAINER 节点类型已下线
+        # if "CONTAINER" in _ENABLED_TYPES:
+        if False:
             logger.info("启动 K8s 容器 Nacos 注册线程（每 30 秒）...")
             k8s_nacos_thread = threading.Thread(
                 target=k8s_nacos_register_loop, kwargs={"interval": 30}, daemon=True,
@@ -598,24 +654,25 @@ def main():
         logger.info(f"  FastAPI API 服务（始终启用）")
         logger.info(f"  心跳上报（始终启用）")
         logger.info(f"  任务处理（始终启用）")
-        if "VIRTUAL_MACHINE" in _ENABLED_TYPES or "DISPLAY_CONSOLE" in _ENABLED_TYPES:
-            logger.info(f"  进程信息上报（每 10 秒）")
-            logger.info(f"  Nacos 服务注册（每 30 秒）")
-            logger.info(f"  Nacos 心跳发送（每 10 秒）")
-            logger.info(f"  进程资源告警（每 30 秒）")
-        if "HARBOR" in _ENABLED_TYPES:
-            logger.info(f"  Helm release 同步（每 30 秒）")
-        if "KUBERNETES" in _ENABLED_TYPES:
-            logger.info(f"  K8s 任务处理")
-        if "CONTAINER" in _ENABLED_TYPES:
-            logger.info(f"  K8s 容器 Nacos 注册（每 30 秒）")
-            logger.info(f"  K8s 容器 Nacos 心跳（每 10 秒）")
-            logger.info(f"  K8s 容器资源告警（每 30 秒）")
+        # [临时禁用] Nacos / 进程监控 / K8s-Helm / 插件的启动日志
+        # if "VIRTUAL_MACHINE" in _ENABLED_TYPES or "DISPLAY_CONSOLE" in _ENABLED_TYPES:
+        #     logger.info(f"  进程信息上报（每 10 秒）")
+        #     logger.info(f"  Nacos 服务注册（每 30 秒）")
+        #     logger.info(f"  Nacos 心跳发送（每 10 秒）")
+        #     logger.info(f"  进程资源告警（每 30 秒）")
+        # if "HARBOR" in _ENABLED_TYPES:
+        #     logger.info(f"  Helm release 同步（每 30 秒）")
+        # if "KUBERNETES" in _ENABLED_TYPES:
+        #     logger.info(f"  K8s 任务处理")
+        # if "CONTAINER" in _ENABLED_TYPES:
+        #     logger.info(f"  K8s 容器 Nacos 注册（每 30 秒）")
+        #     logger.info(f"  K8s 容器 Nacos 心跳（每 10 秒）")
+        #     logger.info(f"  K8s 容器资源告警（每 30 秒）")
         if "DISPLAY_CONSOLE" in _ENABLED_TYPES:
-            logger.info(f"  显控台进程巡检（每 10 秒）")
             logger.info(f"  显控台任务处理（xkt_*，仅本类型节点执行）")
-        if "PLUGIN" in _ENABLED_TYPES:
-            logger.info(f"  插件任务处理（plugin_*，仅本类型节点执行）")
+        # [临时禁用] PLUGIN 节点类型已下线
+        # if "PLUGIN" in _ENABLED_TYPES:
+        #     logger.info(f"  插件任务处理（plugin_*，仅本类型节点执行）")
         logger.info(f"  Agent ID: {agent_id}")
         logger.info("=" * 50)
 

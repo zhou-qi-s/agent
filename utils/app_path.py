@@ -22,11 +22,23 @@
 
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 import yaml
 
 from utils.config_loader import get_apps_dir, get_download_dir
+
+
+_VERSION_SUFFIX_RE = re.compile(r"[._]v?\d+(?:\.\d+)+$", re.IGNORECASE)
+
+
+def normalize_app_name(value: Any) -> str:
+    """应用名去掉末尾版本段，保留类型段：ruoyi.YYJCRJ.XNJ.3.9.3 -> ruoyi.YYJCRJ.XNJ。"""
+    name = str(value or "").strip()
+    if not name:
+        return ""
+    return _VERSION_SUFFIX_RE.sub("", name) or name
 
 # 运行区状态目录与状态文件名
 STATE_DIR_NAME = "state"
@@ -104,20 +116,22 @@ def resolve_sub_dir(app_name: str, roots: Optional[List[str]] = None) -> str:
     return ""
 
 
-def find_cache_component_dir(app_name: str, sub_dir: str = "") -> Optional[str]:
+def find_cache_component_dir(app_name: str, sub_dir: str = "", version: str = "") -> Optional[str]:
     """
     在缓存区中查找应用的组件目录。
 
-    对应目录：{server.download}/[{sub_dir}/]{app_name}/
+    支持两种实际缓存结构：
+    {download}/[{sub_dir}/]{app_name}/ 与 {download}/[{sub_dir}/]{app_name}.{version}/。
 
     参数:
-        app_name: 应用名称（平台下发的 file_name）
+        app_name: 应用名称（Agent 本地库里保存的不带版本的应用名）
         sub_dir:  类别子目录（"plugin" / "displayConsole"，留空为虚拟机应用）
+        version:  版本号；平铺结构需要它来定位组件目录
 
     返回:
         目录绝对路径；不存在返回 None
     """
-    app_name = (app_name or "").strip()
+    app_name = normalize_app_name(app_name)
     if not app_name:
         return None
 
@@ -125,8 +139,17 @@ def find_cache_component_dir(app_name: str, sub_dir: str = "") -> Optional[str]:
     if not download_dir:
         return None
 
-    component_dir = os.path.join(_join_sub_dir(download_dir, sub_dir), app_name)
-    return component_dir if os.path.isdir(component_dir) else None
+    base = _join_sub_dir(download_dir, sub_dir)
+    component_dir = os.path.join(base, app_name)
+    if os.path.isdir(component_dir):
+        return component_dir
+
+    version_text = str(version or "").strip()
+    if version_text:
+        flat_dir = os.path.join(base, f"{app_name}.{version_text}")
+        if os.path.isdir(flat_dir):
+            return flat_dir
+    return None
 
 
 def list_cache_versions(app_name: str, sub_dir: str = "") -> List[str]:
@@ -164,24 +187,59 @@ def find_cache_version_dir(app_name: str, version: str = "", sub_dir: str = "") 
     """
     在缓存区中查找指定版本的目录。
 
-    对应目录：{server.download}/[{sub_dir}/]{app_name}/{version}/
+    新模型：{download}/[{sub_dir}/]{应用ID}/{softwareId}/
+    兼容旧模型：{download}/[{sub_dir}/]{应用名}/{展示版本}/ 及平铺结构。
 
     参数:
-        app_name: 应用名称
-        version:  版本号；留空时取「修改时间最新」的版本
+        app_name: 应用身份（新模型为平台应用ID，旧模型为应用名）
+        version:  新模型为软件仓库 softwareId；旧模型为展示版本号
         sub_dir:  类别子目录（"plugin" / "displayConsole"，留空为虚拟机应用）
 
     返回:
         目录绝对路径；不存在返回 None
     """
-    component_dir = find_cache_component_dir(app_name, sub_dir)
+    app_name = normalize_app_name(app_name)
+    version_text = str(version or "").strip()
+    download_dir = get_download_dir()
+    if not app_name or not download_dir:
+        return None
+
+    # 新模型优先：应用ID 目录 + softwareId 子目录。
+    # 调用方传 version 时，先按状态表把展示版本反查成 softwareId。
+    if version_text:
+        folder_id = version_text
+        try:
+            from core import app_state_store
+            mapped = app_state_store.find_software_id_by_version(app_name, version_text)
+            if mapped:
+                folder_id = mapped
+        except Exception:
+            pass
+        new_dir = os.path.join(_join_sub_dir(download_dir, sub_dir), app_name, folder_id)
+        if os.path.isdir(new_dir):
+            return new_dir
+        # 兼容老任务参数：app_name 传的是 softwareId、version 传展示版本。
+        try:
+            service_name = app_state_store.find_service_by_software_id(app_name)
+            if service_name and service_name != app_name:
+                new_dir = os.path.join(_join_sub_dir(download_dir, sub_dir), service_name, app_name)
+                if os.path.isdir(new_dir):
+                    return new_dir
+        except Exception:
+            pass
+
+    component_dir = find_cache_component_dir(app_name, sub_dir, version_text)
     if not component_dir:
         return None
 
-    # 指定版本：直接校验目录是否存在
-    if version:
-        version_dir = os.path.join(component_dir, version.strip())
-        return version_dir if os.path.isdir(version_dir) else None
+    # 旧模型：标准结构 {component}/{version}；平铺结构 {app}.{version}/{version}
+    if version_text:
+        version_dir = os.path.join(component_dir, version_text)
+        if os.path.isdir(version_dir):
+            return version_dir
+        if os.path.basename(os.path.normpath(component_dir)) == f"{app_name.strip()}.{version_text}":
+            return component_dir
+        return None
 
     # 未指定版本：取最新的一个
     versions = list_cache_versions(app_name, sub_dir)

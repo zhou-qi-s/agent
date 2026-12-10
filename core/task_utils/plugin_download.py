@@ -282,7 +282,10 @@ def _validate_and_extract_params(parameters: Dict[str, Any]) -> tuple:
         'task_id': task_id,
         'download_url': download_url,
         'save_path': save_path,
+        'service_name': str(parameters.get('service_name') or parameters.get('application_id')
+                            or custom_file_name).strip(),
         'file_name': custom_file_name,
+        'software_id': custom_file_name,
         'file_suffix': file_suffix,
         'version': version,
         # 平台下发的应用记录 ID（写入包内 config/app.yaml，键名 appId）
@@ -696,8 +699,8 @@ def plugin_download_task(parameters: Dict[str, Any], retry: int = 0, timeout: in
     if meta_version and meta_version != version:
         logging.warning("[插件下载] app.yaml 版本号(%s) 与平台版本号(%s) 不一致，"
                         "以平台为准归位", meta_version, version)
-    final_name = file_name
-    final_version = version
+    final_name = str(params.get('service_name') or file_name).strip()
+    final_version = str(params.get('software_id') or file_name).strip()
 
     # ── 8. 归位到 {download}/{sub_dir}/{name}/{version}/ ──
     try:
@@ -721,11 +724,16 @@ def plugin_download_task(parameters: Dict[str, Any], retry: int = 0, timeout: in
     # ★注意：这里先不能清理 staging —— 压缩包还在里面，等改名删除之后再清
 
     # ── 9. 下载成功：把平台下发的应用记录 ID 写入包内 config/app.yaml（键名 appId）──
-    write_app_id(final_version_dir, params.get("app_id"))
+    write_app_id(final_version_dir, params.get("app_id"),
+                 application_id=params.get("application_id") or params.get("catalog_application_id"),
+                 app_type=params.get("app_type"),
+                 service_name=params.get("service_name"),
+                 software_id=params.get("software_id"))
 
     # ── 10. 压缩包按 {应用名}.{后缀} 改名，然后删除（解压完成不留包）──
     archive_suffix = meta_suffix or detected_kind
-    named_archive = _keep_archive_as_named(target_file_path, final_version_dir, final_name, archive_suffix)
+    named_archive = _keep_archive_as_named(target_file_path, final_version_dir,
+                                           params.get("software_id") or final_name, archive_suffix)
     if named_archive:
         result['data']["archive_name"] = os.path.basename(named_archive)
         result['data']["archive_suffix"] = archive_suffix

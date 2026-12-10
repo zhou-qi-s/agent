@@ -1,14 +1,11 @@
 """
 回滚服务任务模块
 
-完整流程：停止当前版本 → **切换 current 软链接** → 启动目标版本
-
-缓存区/运行区分离后：
-    · 版本来源 → state/config.yaml 的 version 字段（原为 {component}/version 文件）
-    · 组件定位 → 运行区 {server.apps}/{service_name}/
-    · 切换版本 → **重建 current 软链接指向目标版本**（原为改写 version 文件）
-                  app/bin/config 无需重建，它们指向 current/xxx
-    · 目标版本校验 → 缓存区 {download}/{service_name}/{target_version}/
+普通应用不使用运行区：
+    · 当前版本来自 SQLite current_installed=1
+    · 目标版本必须是缓存区里已下载的版本
+    · 停旧/装新/启新复用 stop_task / install_task / start_task
+    · 失败时恢复旧版本为 current_installed=1
 """
 
 import logging
@@ -17,25 +14,16 @@ import subprocess
 import time
 from typing import Any, Dict, List, Optional
 
-from utils.app_path import (
-    find_apps_component_dir,
-    find_cache_version_dir,
-    read_state,
-    write_state,
-    read_state_pids,
-    filter_alive_pids,
-    refresh_state_pids,
-    link_to_current,
-    read_pids_from_file,
-    get_process_names,
-    wait_process_alive,
-)
+from utils.app_path import find_cache_version_dir, normalize_pid_list
 from utils.config_loader import load_config
+from core import app_state_store
+from core.task_utils.install import install_task
+from core.task_utils.start import start_task
+from core.task_utils.stop import stop_task
 
 # ── 全局配置 ──
 _CONFIG = load_config()
 _DOWNLOAD_BASE = _CONFIG.get("server", {}).get("download", "")
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
 
 # 启动后等待确认进程存活的秒数（与 start.py 保持一致）
 START_CONFIRM_WAIT = 60
@@ -44,6 +32,37 @@ START_CONFIRM_WAIT = 60
 # =============================================================================
 # 结果构建
 # =============================================================================
+
+def _task_success(result: Dict[str, Any]) -> bool:
+    return bool(result.get("success"))
+
+
+def _task_message(result: Dict[str, Any]) -> str:
+    return str(result.get("message", "") or "")
+
+
+def _has_live_controlled_pid(current: Optional[Dict[str, Any]]) -> bool:
+    """当前安装记录的 pid_file 中是否还有存活进程。"""
+    if not current:
+        return False
+    pid_file = str(current.get("pid_file") or "").strip()
+    if not pid_file or not os.path.isfile(pid_file):
+        return False
+    try:
+        with open(pid_file, "r", encoding="utf-8") as f:
+            pids = normalize_pid_list(f.read())
+    except OSError:
+        return False
+    for pid in pids:
+        if os.name == "nt":
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except (OSError, ProcessLookupError):
+            continue
+    return False
+
 
 def _build_result(
     task_id: str,
@@ -212,24 +231,11 @@ def _execute_script(script_path: str, bin_dir: str, timeout: int) -> Dict[str, A
 # =============================================================================
 
 def _resolve_paths(service_name: str, target_version: str) -> tuple:
-    """
-    解析回滚所需的路径，并校验目标版本是否已存在于缓存区。
+    """按数据库当前安装记录解析回滚参数。
 
     返回:
-        (error, component_dir, current_version, target_version_dir)
-        - 出错: (error_result, "", "", "")
-        - 正常: (None, 运行区组件目录, 当前版本, 缓存区目标版本目录)
+        (error, current, current_version, target_version_dir)
     """
-    if not _APPS_BASE:
-        return (
-            _build_result(
-                "", False, "config.yaml 中未配置 server.apps 运行区路径",
-                error_type="ConfigMissing",
-                error_message="server.apps 未配置",
-            ),
-            "", "", "",
-        )
-
     if not _DOWNLOAD_BASE:
         return (
             _build_result(
@@ -237,28 +243,22 @@ def _resolve_paths(service_name: str, target_version: str) -> tuple:
                 error_type="ConfigMissing",
                 error_message="server.download 未配置",
             ),
-            "", "", "",
+            None, "", "",
         )
 
-    # 运行区组件目录
-    component_dir = find_apps_component_dir(service_name)
-    if not component_dir:
+    current = app_state_store.get_current_installed(service_name)
+    if not current:
         return (
             _build_result(
-                "", False,
-                f"运行区组件不存在: {os.path.join(_APPS_BASE, service_name)}",
-                error_type="AppsComponentNotFound",
-                error_message=f"运行区未找到组件 {service_name}，请先执行安装任务",
+                "", False, f"本地状态表中没有应用 {service_name} 的当前安装版本",
+                error_type="CurrentInstalledNotFound",
+                error_message="没有 current_installed=1 的版本，无法回滚",
             ),
-            "", "", "",
+            None, "", "",
         )
+    current_version = str(current.get("version") or "").strip()
 
-    # 当前版本来自运行状态文件
-    state = read_state(service_name)
-    current_version = str(state.get("version", "") or "").strip()
-
-    # 校验目标版本在缓存区中是否存在（回滚是切到已下载过的版本）
-    target_version_dir = find_cache_version_dir(service_name, target_version)
+    target_version_dir = find_cache_version_dir(service_name, target_version, sub_dir)
     if not target_version_dir:
         return (
             _build_result(
@@ -267,10 +267,10 @@ def _resolve_paths(service_name: str, target_version: str) -> tuple:
                 error_type="TargetVersionNotFound",
                 error_message=f"目标版本 {target_version} 未下载，无法回滚",
             ),
-            "", "", "",
+            current, current_version, "",
         )
 
-    return None, component_dir, current_version, target_version_dir
+    return None, current, current_version, target_version_dir
 
 
 # =============================================================================
@@ -278,27 +278,12 @@ def _resolve_paths(service_name: str, target_version: str) -> tuple:
 # =============================================================================
 
 def rollback_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -> Dict[str, Any]:
-    """
-    回滚服务任务（停止当前版本 → 切换版本号 → 启动目标版本）。
-
-    参数:
-        - task_id:      任务ID（必填）
-        - service_name: 服务名称（必填），同时也是组件目录名
-        - version:      回滚目标版本号（必填）
-
-    流程:
-        1. 从 state/config.yaml 读取当前版本
-        2. 若当前版本 == 目标版本 → 返回提示
-        3. 校验目标版本已存在于缓存区 {download}/{service_name}/{target_version}/
-        4. 停止当前版本（运行区 bin/stop.sh + 校验进程已销毁）
-        5. **重建 current 软链接指向目标版本** + 更新 state.version
-        6. 启动目标版本（运行区 bin/start.sh）
-    """
+    """回滚到缓存区里已下载的指定版本，按数据库 current_installed=1 记录执行。"""
     task_id = str(parameters.get("task_id", "") or "").strip()
     service_name = str(parameters.get("service_name", "") or "").strip()
     target_version = str(parameters.get("version", "") or "").strip()
+    sub_dir = str(parameters.get("sub_dir", "") or "").strip()
 
-    # ── 参数校验 ──
     missing: List[str] = []
     for key, val in [
         ("task_id", task_id),
@@ -315,10 +300,7 @@ def rollback_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300
         )
 
     steps: List[Dict[str, Any]] = []
-
-    # ── 路径解析 ──
-    error, component_dir, current_version, target_version_dir = \
-        _resolve_paths(service_name, target_version)
+    error, current, current_version, target_version_dir = _resolve_paths(service_name, target_version)
     if error:
         error["task_id"] = task_id
         error["data"] = {
@@ -329,305 +311,135 @@ def rollback_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300
         }
         return error
 
-    logging.info(
-        "[rollback_task] service=%s, current_version=%s, target_version=%s",
-        service_name, current_version or "(无)", target_version,
-    )
+    logging.info("[rollback_task] service=%s, current=%s, target=%s",
+                 service_name, current_version or "(无)", target_version)
 
-    # ── 版本比对 ──
     if current_version == target_version:
         return _build_result(task_id, True, f"当前版本已是 {target_version}，无需回滚", data={
             "service_name": service_name,
             "version": target_version,
             "status": "already_on_target",
-            "component_dir": component_dir,
             "steps": steps,
         })
 
-    # ── Step 1: 停止当前版本 ──
-    # 判据与 stop_task 一致：state 中有存活的 pids
-    ext = ".bat" if os.name == "nt" else ".sh"
-    was_running = False   # 记录原版本是否在运行，决定回滚后是否启动
-
-    if current_version:
-        alive_pids = filter_alive_pids(read_state_pids(service_name), service_name)
-        pid_before = ",".join(str(p) for p in alive_pids)
-
-        if alive_pids:
-            # 执行运行区的 bin/stop.sh（经 current/bin 软链接）
-            old_bin_dir = os.path.join(component_dir, "bin")
-            stop_script_path = os.path.join(old_bin_dir, f"stop{ext}")
-
-            if not os.path.isfile(stop_script_path):
-                return _build_result(
-                    task_id, False, f"当前版本停止脚本不存在: {stop_script_path}",
-                    data={
-                        "service_name": service_name,
-                        "current_version": current_version,
-                        "target_version": target_version,
-                        "steps": steps,
-                    },
-                    error_type="StopScriptNotFound",
-                    error_message=f"当前版本 {current_version} 的 bin 目录下无停止脚本，无法停止旧进程",
-                )
-
-            # 记录旧进程启动时间戳，用于 stop 后校验 PID 是否被回收复用
-            pid_start_ticks = _get_process_start_ticks(alive_pids[0])
-            if pid_start_ticks is not None:
-                logging.info("[rollback_task] 旧进程启动时间戳: %s", pid_start_ticks)
-
-            # 执行 stop 脚本
-            logging.info("[rollback_task] 执行停止脚本: %s", stop_script_path)
-            stop_exec = _execute_script(stop_script_path, old_bin_dir, min(timeout, 60))
-            logging.info(
-                "[rollback_task] 停止脚本执行完成, exit_code=%s, stdout=%s, stderr=%s",
-                stop_exec["exit_code"], stop_exec.get("stdout", ""), stop_exec.get("stderr", ""),
-            )
-            steps.append({
-                "step": "stop_current",
-                "success": stop_exec["success"],
-                "message": "停止当前版本" + ("成功" if stop_exec["success"] else f"失败 (exit_code={stop_exec['exit_code']})"),
-                "data": {
-                    "pid_before": pid_before,
-                    "exit_code": stop_exec["exit_code"],
-                    "stdout": stop_exec.get("stdout", ""),
-                    "stderr": stop_exec.get("stderr", ""),
-                },
-            })
-
-            if not stop_exec["success"]:
-                return _build_result(
-                    task_id, False, f"停止当前版本失败 (exit_code={stop_exec['exit_code']})",
-                    data={
-                        "service_name": service_name,
-                        "current_version": current_version,
-                        "target_version": target_version,
-                        "steps": steps,
-                    },
-                    error_type="StopCurrentFailed",
-                    error_message=stop_exec.get("stderr", "") or f"脚本退出码: {stop_exec['exit_code']}",
-                )
-
-            # 校验进程是否已销毁（多 PID 逐一检查，带等待重试）
-            still_alive = []
-            for pid_int in alive_pids:
-                exp_start = pid_start_ticks if pid_int == alive_pids[0] else None
-                alive = True
-                for attempt in range(3):
-                    try:
-                        if not _process_exists(pid_int, exp_start):
-                            alive = False
-                            break
-                    except Exception:
-                        alive = False
-                        break
-                    # kill -9 后进程可能短暂处于退出中，等待后重试
-                    time.sleep(1)
-                if alive:
-                    still_alive.append(str(pid_int))
-            if still_alive:
-                return _build_result(
-                    task_id, False, f"进程 {', '.join(still_alive)} 仍然存活，停止失败",
-                    data={
-                        "service_name": service_name,
-                        "current_version": current_version,
-                        "target_version": target_version,
-                        "pids": alive_pids,
-                        "process_still_alive": True,
-                        "steps": steps,
-                    },
-                    error_type="ProcessStillAlive",
-                    error_message=f"PID {', '.join(still_alive)} 进程仍然存活，无法继续回滚",
-                )
-
-            logging.info("[rollback_task] 进程 %s 已销毁", pid_before)
-            was_running = True
-
-            # 清空运行状态（pids/processes 清空，runtime 置 false）
-            refresh_state_pids(service_name, [], [])
-        else:
-            logging.info("[rollback_task] 当前版本未运行，跳过停止步骤")
-            steps.append({
-                "step": "stop_current",
-                "success": True,
-                "message": "当前版本未运行，跳过停止",
-            })
-    else:
-        logging.info("[rollback_task] 无当前版本，跳过停止步骤")
+    # ── Step 1: 停止当前安装版本 ──
+    was_running = (
+        app_state_store.normalize_status(current.get("runtime_status"))
+        == app_state_store.STATUS_RUNNING
+        or _has_live_controlled_pid(current)
+    )
+    if was_running:
+        stop_result = stop_task({
+            "task_id": f"{task_id}-stop",
+            "service_name": service_name,
+            "sub_dir": sub_dir,
+        }, retry=0, timeout=min(timeout, 60))
         steps.append({
             "step": "stop_current",
-            "success": True,
-            "message": "无当前版本，跳过停止",
+            "success": _task_success(stop_result),
+            "message": _task_message(stop_result),
+            "data": stop_result.get("data", {}),
+        })
+        if not _task_success(stop_result):
+            return _build_result(
+                task_id, False, f"停止当前版本失败: {_task_message(stop_result)}",
+                data={"service_name": service_name, "current_version": current_version,
+                      "target_version": target_version, "steps": steps},
+                error_type="RollbackStopFailed",
+                error_message=_task_message(stop_result),
+            )
+    else:
+        steps.append({
+            "step": "stop_current", "success": True,
+            "message": "当前版本未运行，跳过停止",
         })
 
-    # ── Step 2: 切换 current 软链接指向目标版本 + 更新 state.version ──
-    # 核心动作：只需重建 current 一条链接，app/bin/config 无需重建
-    relink = link_to_current(service_name, target_version, _DOWNLOAD_BASE, _APPS_BASE)
-    if not relink.get("ok"):
-        return _build_result(
-            task_id, False, f"切换版本失败: {relink.get('error')}",
-            data={
-                "service_name": service_name,
-                "current_version": current_version,
-                "target_version": target_version,
-                "steps": steps,
-            },
-            error_type="VersionSwitchFailed",
-            error_message=relink.get("error", "重建 current 软链接失败"),
-        )
-    logging.info("[rollback_task] current 软链接已指向: %s", target_version)
+    # ── Step 2: 安装目标版本（成功后 current_installed 指向目标版本）──
+    software_id = str(parameters.get("softwareId") or parameters.get("software_id")
+                      or app_state_store.find_software_id_by_version(service_name, target_version)
+                      or service_name).strip()
+    install_params: Dict[str, Any] = {
+        "task_id": task_id,
+        "service_name": service_name,
+        "file_name": software_id,
+        "version": target_version,
+        "sub_dir": sub_dir,
+    }
+    for _key in ("install_scripts", "execute_script", "app_id", "softwareId",
+                 "software_id", "application_id", "app_type"):
+        if _key in parameters and parameters[_key] is not None:
+            install_params[_key] = parameters[_key]
+
+    install_result = install_task(install_params, retry=retry, timeout=timeout)
     steps.append({
-        "step": "switch_version",
-        "success": True,
-        "message": f"current 软链接已切换到 {target_version}(原: {current_version or '无'})",
+        "step": "install_target",
+        "success": _task_success(install_result),
+        "message": _task_message(install_result),
+        "data": install_result.get("data", {}),
     })
+    if not _task_success(install_result):
+        app_state_store.restore_installed(service_name, current_version)
+        return _build_result(
+            task_id, False, f"安装目标版本失败，已恢复当前安装版本: {_task_message(install_result)}",
+            data={"service_name": service_name, "current_version": current_version,
+                  "target_version": target_version, "steps": steps},
+            error_type="RollbackInstallFailed",
+            error_message=_task_message(install_result),
+        )
 
-    # 同步运行状态中的版本号
-    state = read_state(service_name)
-    if state:
-        state["version"] = target_version
-        write_state(service_name, state)
-
-    # ── Step 3: 启动目标版本 ──
-    # 只有原版本本来就在运行时才重启，保持「回滚到操作前状态」的语义；
-    # 原本未运行的服务，回滚后也保持未运行。
+    # ── Step 3: 原版本在运行才启动目标版本 ──
     if not was_running:
-        logging.info("[rollback_task] 原版本未运行，跳过启动步骤")
         steps.append({
-            "step": "start_target",
-            "success": True,
+            "step": "start_target", "success": True,
             "message": "原版本未运行，回滚后保持未运行",
         })
         return _build_result(task_id, True,
                              f"回滚完成: {current_version or '无'} → {target_version}",
-                             data={
-                                 "status": "rollback_done",
-                                 "service_name": service_name,
-                                 "old_version": current_version,
-                                 "current_version": target_version,
-                                 "component_dir": component_dir,
-                                 "pids": [],
-                                 "alive_confirmed": False,
-                                 "steps": steps,
-                             })
+                             data={"status": "rollback_done", "service_name": service_name,
+                                   "old_version": current_version, "current_version": target_version,
+                                   "target_version_dir": target_version_dir, "steps": steps})
 
-    target_bin_dir = os.path.join(component_dir, "bin")
-    target_start_script = os.path.join(target_bin_dir, f"start{ext}")
-
-    if not os.path.isfile(target_start_script):
-        return _build_result(
-            task_id, False, f"目标版本启动脚本不存在: {target_start_script}",
-            data={
-                "service_name": service_name,
-                "current_version": current_version,
-                "target_version": target_version,
-                "steps": steps,
-            },
-            error_type="StartScriptNotFound",
-            error_message=f"目标版本 {target_version} 的 bin 目录下无启动脚本: {target_start_script}",
-        )
-
-    logging.info("[rollback_task] 使用目标版本启动脚本: %s", target_start_script)
-
-    # 执行 start 脚本
-    logging.info("[rollback_task] 执行目标版本启动脚本: %s", target_start_script)
-    start_exec = _execute_script(target_start_script, target_bin_dir, min(timeout, 60))
-    logging.info(
-        "[rollback_task] 启动脚本执行完成, exit_code=%s, stdout=%s, stderr=%s",
-        start_exec["exit_code"], start_exec.get("stdout", ""), start_exec.get("stderr", ""),
-    )
-
-    if not start_exec["success"]:
-        # 启动失败 → 把 current 切回原版本（软链接回切，只需一步）
-        logging.error("[rollback_task] 目标版本启动失败，尝试把 current 切回原版本 %s",
-                      current_version or "(无)")
-        if current_version:
-            back = link_to_current(service_name, current_version, _DOWNLOAD_BASE, _APPS_BASE)
-            st = read_state(service_name)
-            if st:
-                st["version"] = current_version
-                write_state(service_name, st)
-            steps.append({
-                "step": "recover_version",
-                "success": bool(back.get("ok")),
-                "message": (f"启动失败，current 已切回 {current_version}"
-                            if back.get("ok") else f"切回失败: {back.get('error')}"),
-            })
-        else:
-            steps.append({
-                "step": "recover_version",
-                "success": False,
-                "message": "无原版本可切回",
-            })
-
-        return _build_result(
-            task_id, False, f"启动目标版本 {target_version} 失败 (exit_code={start_exec['exit_code']})",
-            data={
-                "service_name": service_name,
-                "current_version": current_version,
-                "target_version": target_version,
-                "steps": steps,
-            },
-            error_type="StartTargetFailed",
-            error_message=start_exec.get("stderr", "") or f"脚本退出码: {start_exec['exit_code']}",
-        )
-
-    # 启动脚本返回成功 → 等 60 秒确认进程存活，并写入运行状态
+    start_result = start_task({
+        "task_id": task_id,
+        "service_name": service_name,
+        "version": target_version,
+        "sub_dir": sub_dir,
+    }, retry=retry, timeout=timeout)
     steps.append({
         "step": "start_target",
-        "success": True,
-        "message": f"目标版本 {target_version} 启动脚本执行成功",
-        "data": {
-            "exit_code": start_exec["exit_code"],
-            "stdout": start_exec.get("stdout", ""),
-        },
+        "success": _task_success(start_result),
+        "message": _task_message(start_result),
+        "data": start_result.get("data", {}),
     })
-
-    # 读取脚本写入的 pid（state/pid），等待确认存活
-    pids = read_pids_from_file(service_name)
-    confirm = {"confirmed": False, "pids": pids}
-    if pids:
-        confirmed = wait_process_alive(service_name, pids, START_CONFIRM_WAIT)
-        confirm["confirmed"] = confirmed
-        if confirmed:
-            new_state = read_state(service_name)
-            new_state.update({
-                "pids": pids,
-                "processes": get_process_names(pids),
-                "name": service_name,
-                "runtime": True,
-                "version": target_version,
-            })
-            new_state.pop("pid", None)
-            write_state(service_name, new_state)
-            steps.append({
-                "step": "confirm_alive",
-                "success": True,
-                "message": f"进程 {pids} 在 {START_CONFIRM_WAIT} 秒后仍存活",
-            })
-        else:
-            steps.append({
-                "step": "confirm_alive",
-                "success": False,
-                "message": f"进程 {pids} 在 {START_CONFIRM_WAIT} 秒内已退出",
-            })
-    else:
+    if not _task_success(start_result):
+        app_state_store.restore_installed(service_name, current_version)
+        recovery = start_task({
+            "task_id": f"{task_id}-recover",
+            "service_name": service_name,
+            "version": current_version,
+            "sub_dir": sub_dir,
+        }, retry=0, timeout=timeout)
         steps.append({
-            "step": "confirm_alive",
-            "success": False,
-            "message": "启动脚本未写入 pid 文件",
+            "step": "recover_old",
+            "success": _task_success(recovery),
+            "message": "旧版本恢复启动" + ("成功" if _task_success(recovery) else "失败"),
+            "data": recovery.get("data", {}),
         })
+        return _build_result(
+            task_id, False, f"启动目标版本失败，已恢复当前安装版本: {_task_message(start_result)}",
+            data={"service_name": service_name, "current_version": current_version,
+                  "target_version": target_version, "steps": steps},
+            error_type="RollbackStartFailed",
+            error_message=_task_message(start_result),
+        )
 
-    return _build_result(task_id, True, f"回滚完成: {current_version or '无'} → {target_version}", data={
-        "status": "rollback_done",
-        "service_name": service_name,
-        "old_version": current_version,
-        "current_version": target_version,
-        "component_dir": component_dir,
-        "pids": pids,
-        "alive_confirmed": confirm["confirmed"],
-        "steps": steps,
-    })
+    return _build_result(task_id, True,
+                         f"回滚完成: {current_version or '无'} → {target_version}",
+                         data={"status": "rollback_done", "service_name": service_name,
+                               "old_version": current_version, "current_version": target_version,
+                               "target_version_dir": target_version_dir, "steps": steps})
+
+
 
 
 # ── 自测入口 ──

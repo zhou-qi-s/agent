@@ -64,8 +64,9 @@ def _iter_services() -> List[Tuple[str, str]]:
     if not _APPS_BASE or not os.path.isdir(_APPS_BASE):
         return services
 
-    scan_roots: List[Tuple[str, str]] = [(_APPS_BASE, "")]
-    for sub_root in (_XKT_SERVICE_ROOT, _PLUGIN_SERVICE_ROOT):
+    # 普通应用和显控台都不再使用运行区；这里只保留插件的旧状态兜底清理。
+    scan_roots: List[Tuple[str, str]] = []
+    for sub_root in (_PLUGIN_SERVICE_ROOT,):
         root = os.path.join(_APPS_BASE, sub_root)
         if os.path.isdir(root):
             scan_roots.append((root, sub_root))

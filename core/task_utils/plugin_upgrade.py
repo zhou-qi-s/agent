@@ -566,7 +566,8 @@ def plugin_upgrade_task(parameters: Dict[str, Any], retry: int = 0, timeout: int
         "version": new_version,
         "sub_dir": _SUB_DIR,
     }
-    for _key in ("install_dir", "queue_file_name", "queue_file_content"):
+    for _key in ("install_dir", "queue_file_name", "queue_file_content", "install_scripts", "execute_script",
+                 "app_id", "softwareId", "application_id", "app_type"):
         _val = parameters.get(_key)
         if _val:
             _install_params[_key] = _val

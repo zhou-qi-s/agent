@@ -1,13 +1,11 @@
 """
 卸载服务任务模块
 
-在「运行区」定位组件并执行其 bin/uninstall.sh 卸载脚本。
-
-缓存区/运行区分离后：
-    · 组件定位 → {server.apps}/{service_name}/（install 建立的软链接结构）
-    · 版本号   → state/config.yaml 的 version 字段（原为 {component}/version 文件）
-    · 运行检查 → 已运行则拒绝卸载（读 state 的 runtime 与 pids）
-    · 卸载收尾 → 清空状态文件（pids=[] / processes=[] / runtime=false）
+普通应用不使用运行区：
+    · 当前版本来自 SQLite current_installed=1 记录
+    · 卸载脚本优先取安装回执里的绝对路径
+    · 运行检查取回执中的 pid_file
+    · 卸载成功后清掉该版本的 current_installed 标记，缓存包保留
 """
 
 import logging
@@ -16,14 +14,11 @@ import shutil
 import subprocess
 from typing import Any, Dict, Optional
 
+from core import app_state_store
+from core.task_utils.install_script import InstallScriptError, prepare_script_execution
 from utils.app_path import (
-    find_apps_component_dir,
-    read_state,
-    read_state_pids,
-    filter_alive_pids,
-    is_running,
-    resolve_bin_dir,
-    build_script_env,
+    find_cache_version_dir,
+    normalize_pid_list,
 )
 from utils.config_loader import load_config
 
@@ -65,54 +60,47 @@ def _build_result(
     }
 
 
-def _resolve_paths(service_name: str) -> tuple:
-    """
-    在运行区解析组件路径。
+def _resolve_paths(service_name: str, sub_dir: str = "") -> tuple:
+    """按 SQLite current_installed=1 记录解析卸载路径。
 
     返回:
-        (error, component_dir, version, bin_dir)
-        - 出错: (error_result, "", "", "")
-        - 正常: (None, 运行区组件目录, version, 运行区 bin 目录)
+        (error, current, component_dir, version, bin_dir)
     """
-    if not _APPS_BASE:
+    current = app_state_store.get_current_installed(service_name)
+    if not current:
         return (
             _build_result(
-                "", False, "config.yaml 中未配置 server.apps 运行区路径",
-                error_type="ConfigMissing",
-                error_message="server.apps 未配置",
+                "", False, "本地状态表中没有当前安装记录",
+                error_type="CurrentInstalledNotFound",
+                error_message="没有 current_installed=1 的版本，无需卸载",
             ),
-            "", "", "",
+            None, "", "", "",
         )
 
-    # 在运行区定位组件目录
-    component_dir = find_apps_component_dir(service_name)
-    if not component_dir:
-        return (
-            _build_result(
-                "", False, f"运行区组件不存在: {os.path.join(_APPS_BASE, service_name)}",
-                error_type="AppsComponentNotFound",
-                error_message=f"运行区未找到组件 {service_name}，无需卸载",
-            ),
-            "", "", "",
-        )
-
-    # 版本号来自运行状态文件
-    state = read_state(service_name)
-    version = str(state.get("version", "") or "").strip()
+    file_name = str(current.get("file_name") or current.get("app_name") or service_name).strip()
+    version = str(current.get("version") or "").strip()
     if not version:
         return (
             _build_result(
-                "", False, "运行状态中 version 字段为空",
+                "", False, "当前安装记录的版本号为空",
                 error_type="VersionMissing",
-                error_message="state/config.yaml 中未记录版本号，无法定位卸载脚本",
+                error_message="无法定位卸载脚本",
             ),
-            "", "", "",
+            current, "", "", "",
         )
 
-    # bin 目录：优先按安装回执的实际安装位置（{install_path}/bin），
-    # 没有回执或位置不存在时回落 {apps}/{service_name}/bin（指向 current/bin 的软链接）。
-    fallback_bin = os.path.join(component_dir, "bin")
-    bin_dir = resolve_bin_dir(service_name, fallback_bin)
+    component_dir = find_cache_version_dir(file_name, version, sub_dir)
+    if not component_dir:
+        return (
+            _build_result(
+                "", False, f"缓存版本目录不存在: {file_name}/{version}",
+                error_type="VersionDirNotFound",
+                error_message="缓存区中找不到当前版本的卸载脚本目录",
+            ),
+            current, "", version, "",
+        )
+
+    bin_dir = os.path.join(component_dir, "bin")
     if not os.path.isdir(bin_dir):
         return (
             _build_result(
@@ -120,10 +108,10 @@ def _resolve_paths(service_name: str) -> tuple:
                 error_type="FileNotFoundError",
                 error_message=f"bin 目录不存在: {bin_dir}",
             ),
-            "", "", "",
+            current, component_dir, version, bin_dir,
         )
 
-    return None, component_dir, version, bin_dir
+    return None, current, component_dir, version, bin_dir
 
 
 def _execute_script(script_path: str, bin_dir: str, timeout: int,
@@ -203,6 +191,8 @@ def uninstall_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 30
     """
     task_id = str(parameters.get("task_id", "") or "").strip()
     service_name = str(parameters.get("service_name", "") or "").strip()
+    requested_version = str(parameters.get("version", "") or "").strip()
+    sub_dir = str(parameters.get("sub_dir", "") or "").strip()
 
     # ── 参数校验 ──
     if not task_id:
@@ -213,7 +203,7 @@ def uninstall_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 30
                              error_type="ParameterMissing", error_message="service_name 缺失")
 
     # ── 路径解析 ──
-    error, component_dir, version, bin_dir = _resolve_paths(service_name)
+    error, current, component_dir, version, bin_dir = _resolve_paths(service_name, sub_dir)
     if error:
         error["task_id"] = task_id
         error["data"] = {
@@ -221,8 +211,36 @@ def uninstall_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 30
             "service_name": service_name,
         }
         return error
+    if requested_version and requested_version != version:
+        return _build_result(
+            task_id, False,
+            f"版本 {requested_version} 不是当前安装版本 {version}，请先安装该版本",
+            data={"service_name": service_name, "version": requested_version,
+                  "current_version": version},
+            error_type="NotCurrentInstalled",
+            error_message="只能卸载数据库中 current_installed=1 的版本",
+        )
+
+    install_path = str(current.get("install_path") or "").strip() or component_dir
+    pid_file = str(current.get("pid_file") or "").strip() or os.path.join(component_dir, "config", "pid")
+    uninstall_script_receipt = str(current.get("uninstall_script") or "").strip()
 
     logging.info("[uninstall_task] 组件目录: %s, 版本: %s, bin目录: %s", component_dir, version, bin_dir)
+
+    # ── 页面编辑内容放入单次执行工作区，不修改缓存包原脚本 ──
+    try:
+        workspace = prepare_script_execution(
+            component_dir,
+            parameters.get("install_scripts"),
+            parameters.get("execute_script") or "uninstall.sh",
+        )
+        script_path = workspace.script_path
+    except InstallScriptError as e:
+        return _build_result(
+            task_id, False, f"卸载脚本参数不合法: {e}",
+            data={"service_name": service_name, "version": version},
+            error_type="InvalidUninstallScript", error_message=str(e),
+        )
 
     base_data = {
         "service_name": service_name,
@@ -232,12 +250,17 @@ def uninstall_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 30
     }
 
     # ── 检查服务是否仍在运行 ──
-    # 判据：state.runtime == true 且 pids 中尚有存活进程
-    # （仅看 runtime 字段不够，可能因异常退出而残留 true）
-    alive_pids = filter_alive_pids(read_state_pids(service_name), service_name)
-    if is_running(service_name) and alive_pids:
+    # 受控 PID 只来自安装回执里的 pid_file，不使用全机进程名匹配结果。
+    try:
+        with open(pid_file, "r", encoding="utf-8") as f:
+            pid_list = normalize_pid_list(f.read())
+    except Exception:
+        pid_list = []
+    alive_pids = [pid for pid in pid_list if os.path.exists(f"/proc/{pid}")] if os.name != "nt" else pid_list
+    if alive_pids:
         pid_value = ",".join(str(p) for p in alive_pids)
         logging.error("[uninstall_task] 服务仍在运行，拒绝卸载: pids=%s", alive_pids)
+        workspace.cleanup()
         return _build_result(
             task_id, False, f"服务仍在运行 (PID: {pid_value})，请先执行停止任务",
             data={
@@ -252,9 +275,12 @@ def uninstall_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 30
         )
 
     # ── 定位 uninstall.sh 脚本 ──
-    ext = ".bat" if os.name == "nt" else ".sh"
-    script_path = os.path.join(bin_dir, f"uninstall{ext}")
+    if script_path is None:
+        workspace.cleanup()
+        ext = ".bat" if os.name == "nt" else ".sh"
+        script_path = uninstall_script_receipt or os.path.join(bin_dir, f"uninstall{ext}")
     if not os.path.isfile(script_path):
+        workspace.cleanup()
         return _build_result(
             task_id, False, f"卸载脚本不存在: {script_path}",
             data=base_data,
@@ -263,11 +289,18 @@ def uninstall_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 30
         )
 
     # ── 执行卸载脚本 ──
-    # 环境变量告知脚本实际安装位置（INSTALL_PATH）：应用装在运行区以外时，
-    # uninstall.sh 需按该位置清理应用本体（运行区只留 state/ 记账目录）。
-    script_env = build_script_env(service_name, version)
+    script_dir = os.path.dirname(script_path) or bin_dir
+    script_env = {
+        "APP_NAME": service_name,
+        "VERSION": version,
+        "INSTALL_PATH": install_path,
+        "AGENT_STATE_DIR": os.path.dirname(pid_file) or os.path.join(install_path, "config"),
+    }
     exec_timeout = min(timeout, 60)
-    exec_result = _execute_script(script_path, bin_dir, exec_timeout, env=script_env)
+    try:
+        exec_result = _execute_script(script_path, script_dir, exec_timeout, env=script_env)
+    finally:
+        workspace.cleanup()
     logging.info(
         "[uninstall_task] 脚本执行完成, exit_code=%s, stdout=%s, stderr=%s",
         exec_result["exit_code"], exec_result.get("stdout", ""), exec_result.get("stderr", ""),
@@ -286,35 +319,19 @@ def uninstall_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 30
             error_message=exec_result.get("stderr", "") or f"脚本退出码: {exec_result['exit_code']}",
         )
 
-    # ── 清理运行区与运行状态 ──
-    # 卸载后组件不应再留在运行区（缓存区保留，可重新安装）
+    # ── 清理运行状态 ──
     cleared = []
+    if pid_file and os.path.isfile(pid_file):
+        try:
+            os.remove(pid_file)
+            cleared.append("pid 文件")
+        except Exception as e:
+            logging.warning("[uninstall_task] 删除 pid 文件失败: %s", e)
+
     try:
-        # 逐个删除软链接（先 unlink，避免 rmtree 追进缓存区真实目录）
-        for name in ("current", "app", "bin", "config"):
-            link = os.path.join(component_dir, name)
-            if os.path.islink(link):
-                os.unlink(link)
-                cleared.append(name)
-            elif os.path.isdir(link):
-                shutil.rmtree(link, ignore_errors=True)
-                cleared.append(name)
-
-        # 删除 runtime / state 目录
-        for d in ("runtime", "state"):
-            p = os.path.join(component_dir, d)
-            if os.path.isdir(p):
-                shutil.rmtree(p, ignore_errors=True)
-                cleared.append(d)
-
-        # 组件目录若已空则一并删除
-        if os.path.isdir(component_dir) and not os.listdir(component_dir):
-            os.rmdir(component_dir)
-            cleared.append("(组件目录)")
-
-        logging.info("[uninstall_task] 运行区已清理: %s", cleared)
+        app_state_store.mark_uninstalled(service_name, version)
     except Exception as e:
-        logging.warning("[uninstall_task] 清理运行区失败（不影响卸载结果）: %s", e)
+        logging.warning("[uninstall_task] 写入 Agent 应用状态表失败: %s", e)
 
     return _build_result(task_id, True, "卸载完成", data={
         **base_data,

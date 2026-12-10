@@ -1,12 +1,11 @@
 """
 停止服务任务模块
 
-在「运行区」定位组件并执行其 bin/stop.sh 停止脚本。
-
-缓存区/运行区分离后：
-    · 组件定位 → {server.apps}/{service_name}/（install 建立的软链接结构）
-    · pid 来源 → state/config.yaml 的 pids 数组（原为 {版本}/runtime/pid）
-    · 停止后校验进程是否真的退出，成功则清空状态（pids=[] / runtime=false）
+普通应用不再使用运行区：
+    · 当前版本Agent 本地 SQLite 的 current_installed=1 记录确定
+    · 停止脚本优先使用安装回执里的绝对路径，回落缓存版本目录 bin/stop.sh
+    · pid 来源优先使用安装回执里的 pid_file
+    · 停止成功后只清数据库运行标记，保留当前安装标记
 """
 
 import logging
@@ -15,20 +14,9 @@ import subprocess
 import time
 from typing import Any, Dict, Optional
 
-from utils.app_path import (
-    find_apps_component_dir,
-    read_state,
-    read_state_pids,
-    refresh_state_pids,
-    get_pid_file,
-    resolve_bin_dir,
-    build_script_env,
-)
-from utils.config_loader import load_config
-
-# ── 全局配置 ──
-_CONFIG = load_config()
-_APPS_BASE = _CONFIG.get("server", {}).get("apps", "")
+from core import app_state_store
+from core.task_utils.install_script import InstallScriptError, prepare_script_execution
+from utils.app_path import normalize_pid_list
 
 # 停止后校验进程退出的重试次数（每次间隔 1 秒）
 # JVM 等进程收到 SIGTERM 后需要数秒优雅退出，不能执行完立即判定
@@ -68,55 +56,50 @@ def _build_result(
     }
 
 
-def _resolve_paths(service_name: str) -> tuple:
+def _resolve_paths(service_name: str, sub_dir: str = "") -> tuple:
     """
-    在运行区解析组件路径。
+    从 Agent 本地状态表解析当前运行/已安装版本，再定位缓存版本目录。
 
     返回:
         (error, component_dir, version, bin_dir)
-        - 出错: (error_result, "", "", "")
-        - 正常: (None, 运行区组件目录, version, 运行区 bin 目录)
     """
-    if not _APPS_BASE:
+    from utils.app_path import find_cache_version_dir
+
+    current = app_state_store.get_current_installed(service_name)
+    if not current:
         return (
             _build_result(
-                "", False, "config.yaml 中未配置 server.apps 运行区路径",
-                error_type="ConfigMissing",
-                error_message="server.apps 未配置",
+                "", False, f"本地状态表中没有应用 {service_name} 的已安装/运行记录",
+                error_type="StateNotFound",
+                error_message="请先执行下载并安装",
             ),
             "", "", "",
         )
 
-    # 在运行区定位组件目录
-    component_dir = find_apps_component_dir(service_name)
-    if not component_dir:
-        return (
-            _build_result(
-                "", False, f"运行区组件不存在: {os.path.join(_APPS_BASE, service_name)}",
-                error_type="AppsComponentNotFound",
-                error_message=f"运行区未找到组件 {service_name}，请先执行安装任务",
-            ),
-            "", "", "",
-        )
-
-    # 版本号来自运行状态文件
-    state = read_state(service_name)
-    version = str(state.get("version", "") or "").strip()
+    file_name = str(current.get("file_name") or current.get("app_name") or service_name).strip()
+    version = str(current.get("version") or "").strip()
     if not version:
         return (
             _build_result(
-                "", False, "运行状态中 version 字段为空",
+                "", False, "本地状态表中当前版本为空",
                 error_type="VersionMissing",
-                error_message="state/config.yaml 中未记录版本号，无法定位停止脚本",
+                error_message="本地状态表中没有版本号，无法定位停止脚本",
             ),
             "", "", "",
         )
 
-    # bin 目录：优先按安装回执的实际安装位置（{install_path}/bin），
-    # 没有回执或位置不存在时回落 {apps}/{service_name}/bin（指向 current/bin 的软链接）。
-    fallback_bin = os.path.join(component_dir, "bin")
-    bin_dir = resolve_bin_dir(service_name, fallback_bin)
+    component_dir = find_cache_version_dir(file_name, version, sub_dir)
+    if not component_dir:
+        return (
+            _build_result(
+                "", False, f"缓存版本目录不存在: {file_name}/{version}",
+                error_type="VersionDirNotFound",
+                error_message="缓存区中找不到当前版本的脚本目录",
+            ),
+            "", "", "",
+        )
 
+    bin_dir = os.path.join(component_dir, "bin")
     return None, component_dir, version, bin_dir
 
 
@@ -285,14 +268,14 @@ def stop_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) ->
         - service_name: 服务名称（必填），同时也是组件目录名
 
     流程:
-        1. 在运行区 {server.apps}/{service_name}/ 定位组件，从 state 读版本号
-        2. 从 state/config.yaml 的 pids 读取目标进程
-        3. 找到 bin/stop.sh 脚本并执行
-        4. 校验各 PID 是否已销毁 → 已销毁则清空状态（pids=[] / runtime=false）
-           并删除 state/pid
+        1. 从 SQLite 的 current_installed=1 记录确定当前版本
+        2. 从安装回执或版本目录 config/pid 读取目标进程
+        3. 优先执行安装回执里的 stop.sh，回落版本目录 bin/stop.sh
+        4. 校验 PID 已退出后清数据库运行标记，并删除回执中的 pid 文件
     """
     task_id = str(parameters.get("task_id", "") or "").strip()
     service_name = str(parameters.get("service_name", "") or "").strip()
+    sub_dir = str(parameters.get("sub_dir", "") or "").strip()
 
     # ── 参数校验 ──
     if not task_id:
@@ -303,7 +286,7 @@ def stop_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) ->
                              error_type="ParameterMissing", error_message="service_name 缺失")
 
     # ── 路径解析 ──
-    error, component_dir, version, bin_dir = _resolve_paths(service_name)
+    error, component_dir, version, bin_dir = _resolve_paths(service_name, sub_dir)
     if error:
         error["task_id"] = task_id
         error["data"] = {
@@ -314,12 +297,31 @@ def stop_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) ->
 
     logging.info("[stop_task] 组件目录: %s, 版本: %s, bin目录: %s", component_dir, version, bin_dir)
 
+    # ── 页面编辑内容放入单次执行工作区，不修改缓存包原脚本 ──
+    try:
+        workspace = prepare_script_execution(
+            component_dir,
+            parameters.get("install_scripts"),
+            parameters.get("execute_script") or "stop.sh",
+        )
+        script_path = workspace.script_path
+    except InstallScriptError as e:
+        return _build_result(
+            task_id, False, f"停止脚本参数不合法: {e}",
+            data={"service_name": service_name, "version": version},
+            error_type="InvalidStopScript", error_message=str(e),
+        )
+
     # ── 读取 PID（执行前）──
-    # pid 来源：运行状态 state/config.yaml 的 pids 数组（支持多进程）
-    running_state = read_state(service_name)
-    pid_list = read_state_pids(service_name)
-    pid_file = get_pid_file(service_name) or os.path.join(
-        component_dir, "state", "pid")
+    # pid 来源优先取安装回执里的绝对路径，回落版本目录 config/pid。
+    current = app_state_store.get_current_installed(service_name) or {}
+    pid_file = str(current.get("pid_file") or "").strip() or os.path.join(component_dir, "config", "pid")
+    stop_script_receipt = str(current.get("stop_script") or "").strip()
+    try:
+        with open(pid_file, "r", encoding="utf-8") as f:
+            pid_list = normalize_pid_list(f.read())
+    except Exception:
+        pid_list = []
     pid_before = ""
     pid_start_ticks = None
 
@@ -333,9 +335,12 @@ def stop_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) ->
         logging.info("[stop_task] 状态文件中无 pid，可能服务未启动")
 
     # ── 定位 stop.sh 脚本 ──
-    ext = ".bat" if os.name == "nt" else ".sh"
-    script_path = os.path.join(bin_dir, f"stop{ext}")
+    if script_path is None:
+        workspace.cleanup()
+        ext = ".bat" if os.name == "nt" else ".sh"
+        script_path = stop_script_receipt or os.path.join(bin_dir, f"stop{ext}")
     if not os.path.isfile(script_path):
+        workspace.cleanup()
         return _build_result(
             task_id, False, f"停止脚本不存在: {script_path}",
             data={"service_name": service_name, "version": version, "bin_dir": bin_dir},
@@ -355,9 +360,19 @@ def stop_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) ->
 
     # ── 执行停止脚本 ──
     # 环境变量告知脚本实际安装位置（INSTALL_PATH）与状态目录（AGENT_STATE_DIR）
-    script_env = build_script_env(service_name, version)
+    install_path = str(current.get("install_path") or "").strip() or component_dir
+    script_dir = os.path.dirname(script_path) or bin_dir
+    script_env = {
+        "APP_NAME": service_name,
+        "VERSION": version,
+        "INSTALL_PATH": install_path,
+        "AGENT_STATE_DIR": os.path.dirname(pid_file) or os.path.join(install_path, "config"),
+    }
     exec_timeout = min(timeout, 60)
-    exec_result = _execute_script(script_path, bin_dir, exec_timeout, env=script_env)
+    try:
+        exec_result = _execute_script(script_path, script_dir, exec_timeout, env=script_env)
+    finally:
+        workspace.cleanup()
     logging.info(
         "[stop_task] 脚本执行完成, exit_code=%s, stdout=%s, stderr=%s",
         exec_result["exit_code"], exec_result.get("stdout", ""), exec_result.get("stderr", ""),
@@ -412,9 +427,7 @@ def stop_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) ->
     else:
         logging.info("[stop_task] 未找到 PID 文件，可能服务未启动，跳过进程校验")
 
-    # ── 更新运行状态：清空 pids / processes，runtime 置 false ──
-    # （refresh_state_pids 内部以空列表调用即完成清空与置位）
-    refresh_state_pids(service_name, [], [])
+    # 运行区状态文件不再更新；运行状态只保存在 Agent 本地 SQLite。
 
     # ── 删除 pid 文件（state/pid）──
     if pid_file and os.path.isfile(pid_file):
@@ -423,6 +436,11 @@ def stop_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) ->
             logging.info("[stop_task] pid 文件已删除: %s", pid_file)
         except Exception as e:
             logging.warning("[stop_task] 删除 pid 文件失败: %s", e)
+
+    try:
+        app_state_store.mark_stopped(service_name)
+    except Exception as e:
+        logging.warning("[stop_task] 写入 Agent 应用状态表失败: %s", e)
 
     return _build_result(task_id, True, "进程已停止", data={
         **base_data,

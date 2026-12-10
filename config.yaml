@@ -7,7 +7,7 @@ server:
   # 留空＝不签名；后端 warn 模式只记日志，strict 模式会 401
   secret: "bontor-agent-2026"
   compartment: CT20261130001
-  type: GENERAL, DISPLAY_CONSOLE, PLUGIN, HARBOR, KUBERNETES, SOFTWARE_REPO, VIRTUAL_MACHINE, CONTAINER
+  type: GENERAL, VIRTUAL_MACHINE, DISPLAY_CONSOLE
   redis:
     host: 127.0.0.1
     port: 6379
@@ -18,26 +18,14 @@ server:
         max_connections: 8 # 连接池最大连接数
         socket_timeout: 15 # 读写超时，需大于任务阻塞读取超时时间
         socket_connect_timeout: 10 #连接超时
-  download: /var/cache/agent/download #默认下载地址（缓存区：仅存放应用包解压后的原始内容，可清理）
-  apps: /var/cache/agent/apps #运行区：需部署的版本由 install 复制到此，app/ 目录以软链接指向缓存区
-  network_interface: "wlp3s0" # 指定网卡名称（如 eth0、以太网），留空则自动检测
+  download: /var/cache/agent/download 
+  apps: /var/cache/agent/apps 
+  network_interface: "wlp3s0" 
   # FastAPI 配置
   fastapi:
     host: 0.0.0.0 # 监听所有网络接口
     port: 19002 # FastAPI 端口
     workers: 1   # 工作进程数
-harbor:
-  agreement: https://
-  username: admin
-  password: 12345
-  download: /var/cache/agent/tools #镜像临时存放地址
-  project: tools
-  template: helm
-  port: 8443
-helm:
-  config: /var/cache/tools/k8s.d/k3s.yaml
-  index_key: helm:release:index       # ZSET 索引
-  data_prefix: "helm:release:data:"   # HASH 详情前缀
 interface:
   register: /api/agent/register #注册
   task_report: /api/agent/task_report #任务结果上报
@@ -48,23 +36,6 @@ interface:
   # nacos注销接口
   deregisterUrl: /api/component/deregister
 version: 1.0.0
-nacos:
-  ip: 192.168.0.5
-  port: 8848
-  # 认证
-  username: nacos
-  password: 123456
-
-  # 常用接口
-  api:
-    register: /nacos/v1/ns/instance          # 注册实例
-    deregister: /nacos/v1/ns/instance        # 删除实例
-    update: /nacos/v1/ns/instance            # 更新实例
-    heartbeat: /nacos/v1/ns/instance/beat    # 发送心跳
-    instance_list: /nacos/v1/ns/instance/list # 查询实例列表
-    service_list: /nacos/v1/ns/service/list  # 查询服务列表
-    service_detail: /nacos/v1/ns/service     # 查询服务详情
-    alarm_report: /nacos/v1/ns/alarm/send     # 上报告警
 agent:
   retry:
     count: 5        # 最大重试次数
@@ -82,23 +53,9 @@ agent:
 upload_interval: 10 # 上报间隔秒
 package:
   json_target_path: /var/cache/agent/json_target # 显控台json文件地址
-k8s:
-  download: /var/cache/tools/k8s.d/k3s.yaml
-  kubeconfig: /var/cache/tools/k8s.d/k3s.yaml
-  deps_dir: /var/cache/agent//offline  # k8s依赖包下载目录
-  cookie: ""  # 下载K8S离线包的Cookie认证（可选）
-  # 安装脚本参数
-  scheme: B  # 安装方案
-  hostname: master1  # 主机名
-  nodes: "master1:192.168.86.183"  # 节点列表
-  ssh_pass: "kylin-999"  # SSH密码
-  
-  # 脚本执行完成后执行的命令
-  post_script: ""  # 如: kubectl get nodes
 
 app_store:
-  # 注意: 地址必须是 Agent 可访问的 app_store 登录接口，登录成功返回 {"code":0,"token":"..."}
-  address: http://10.202.115.94:18099/appStore/admin/login
+  address: http://127.0.0.1:18099/appStore/admin/login
   username: admin
   password: 123456
 
@@ -106,11 +63,18 @@ app_store:
 log_collect:
   enabled: true
   mode: agent             # agent=内置采集；promtail=旧版兼容回滚
-  loki_url: http://192.168.0.5:31000/loki/api/v1/push
+  loki_url: http://10.43.97.3:3100/loki/api/v1/push
   job: app
   namespace: "{app}"
   paths:
     - /var/log/*.log
+    - /home/*/logs/*.log
+    - /var/cache/agent/apps/*/runtime/*.log
+    - /var/cache/agent/apps/*/logs/*.log
+    - /var/cache/agent/apps/*/log/*.log
+    - /var/cache/agent/download/*/*/app/logs/*.log
+    - /var/cache/agent/download/*/*/app/log/*.log
+    - /var/cache/agent/download/*/*/logs/*.log
   database: /var/cache/agent/log-collector.db
   scan_interval: 5
   flush_interval: 2
@@ -118,6 +82,6 @@ log_collect:
   batch_bytes: 1048576
   read_bytes_per_file: 4194304
   spool_max_mb: 512
-  start_position: end
+  start_position: beginning
   request_timeout: 10
   

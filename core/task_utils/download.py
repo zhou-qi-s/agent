@@ -17,7 +17,9 @@ from typing import Any, Dict, Optional
 import requests
 import yaml
 
+from core import app_state_store
 from utils import util
+from utils.app_path import normalize_app_name
 from utils.config_loader import load_config
 
 
@@ -220,46 +222,131 @@ def read_app_meta(extract_dir: str) -> Dict[str, str]:
     return result
 
 
-def write_app_id(version_dir: str, app_id) -> bool:
+def _normalize_process_names(raw: Any) -> list:
+    """把平台下发的进程名称统一成非空字符串列表。"""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else re.split(r"[,，\s]+", str(raw))
+    result = []
+    for item in items:
+        name = str(item or "").strip()
+        if name and name not in result:
+            result.append(name)
+    return result
+
+
+def _app_name_without_version(value: Any) -> str:
+    """兼容测试入口；应用名规范化统一由 app_path.normalize_app_name 提供。"""
+    return normalize_app_name(value)
+
+
+def _app_type_label(app_type: Any) -> str:
+    """平台数字应用类型 -> 包内 app.yaml 的枚举写法。"""
+    value = str(app_type or "").strip()
+    mapping = {
+        "1": "VIRTUAL_MACHINE", "VIRTUAL_MACHINE": "VIRTUAL_MACHINE", "XNJ": "VIRTUAL_MACHINE",
+        "3": "DISPLAY_CONSOLE", "DISPLAY_CONSOLE": "DISPLAY_CONSOLE", "XKT": "DISPLAY_CONSOLE",
+        "4": "PLUGIN", "PLUGIN": "PLUGIN", "CJ": "PLUGIN",
+    }
+    return mapping.get(value, value)
+
+
+def write_app_id(version_dir: str, app_id, application_id=None, app_type=None,
+                 app_name="", app_version="", app_desc="", process_names=None, suffix="",
+                 service_name="", software_id="") -> bool:
     """
-    下载成功后，把平台下发的仓库版本软件 ID 写进包内 config/app.yaml。
+    下载成功后，用平台维护的应用元数据生成/覆盖包内 config/app.yaml，
+    同时向 Agent 本地 SQLite 应用状态表追加一条「已下载」记录。
 
-    为兼容老 Agent/平台，同时保留旧键 appId；新键 softwareId 明确表示
-    「外部软件仓库中某个具体版本」的 ID，不是应用主表 ID。
-
-    参数:
-        version_dir: 归位后的版本目录 {download}[/sub_dir]/{name}/{version}
-        app_id:      仓库 softwareId（可为 str/int，空值则跳过）
-
-    返回:
-        bool: 写入成功 True；无 app_id 或写失败 False（失败只告警，不影响下载结果）
+    新身份模型：
+      appId/applicationId = 平台应用主表ID（应用身份）
+      softwareId          = 软件仓库包ID（缓存目录身份）
+      version             = 包版本（展示/状态身份）
+      service_name        = 平台应用主表ID（本地状态表身份）
     """
     if not version_dir:
         return False
     app_id = str(app_id or "").strip()
-    if not app_id:
-        logging.info("[下载] 未下发 app_id，跳过写入 app.yaml")
-        return False
-
+    service_name = str(service_name or app_id or "").strip()
+    software_id = str(software_id or app_id or "").strip()
     meta_path = os.path.join(version_dir, _META_DIR, _META_FILE)
-    try:
-        meta = {}
-        if os.path.isfile(meta_path):
+    meta = {}
+    if os.path.isfile(meta_path):
+        try:
             with open(meta_path, "r", encoding="utf-8") as f:
-                meta = yaml.safe_load(f) or {}
-            if not isinstance(meta, dict):
-                meta = {}
+                loaded = yaml.safe_load(f) or {}
+            if isinstance(loaded, dict):
+                meta = loaded
+        except Exception as e:
+            logging.warning("[下载] 读取旧 app.yaml 失败，将重新生成: %s -> %s", meta_path, e)
+
+    # name 是应用名（服务目录名），processes 才是进程名。
+    # 不能拿 processes[0] 当 name，否则本地状态表会把服务名记成 java，版本列表查不到。
+    processes = _normalize_process_names(process_names)
+    if processes:
+        meta["processes"] = processes
+
+    normalized = os.path.normpath(version_dir)
+    cache_dir_name = os.path.basename(os.path.dirname(normalized))
+    # app.yaml.name 只做展示/进程名兜底，保留平台下发的可读应用名。
+    app_name_text = (
+        _app_name_without_version(app_name)
+        or _app_name_without_version(meta.get("name", ""))
+        or cache_dir_name
+    )
+    if app_name_text:
+        meta["name"] = app_name_text
+
+    # 新模型：应用身份与版本目录身份分开。
+    identity = service_name or str(application_id or app_id or "").strip() or cache_dir_name
+
+    app_version = str(app_version or "").strip()
+    if app_version:
+        meta["version"] = app_version
+    app_type_label = _app_type_label(app_type)
+    if app_type_label:
+        meta["appType"] = app_type_label
+    if app_desc:
+        meta["desc"] = app_desc
+    suffix = str(suffix or "").strip().lstrip(".")
+    if suffix:
+        meta["suffix"] = suffix
+    if app_id:
         meta["appId"] = app_id
-        meta["softwareId"] = app_id
+    if application_id:
+        meta["applicationId"] = str(application_id).strip()
+    if software_id:
+        meta["softwareId"] = software_id
+
+    try:
         os.makedirs(os.path.dirname(meta_path), exist_ok=True)
         with open(meta_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(meta, f, allow_unicode=True, sort_keys=False,
                            default_flow_style=False)
-        logging.info("[下载] 已写入应用ID到 app.yaml: %s -> appId=%s", meta_path, app_id)
-        return True
+        logging.info("[下载] 已生成 app.yaml: %s", meta_path)
     except Exception as e:
-        logging.warning("[下载] 写入应用ID到 app.yaml 失败: %s -> %s", meta_path, e)
-        return False
+        logging.warning("[下载] 写入 app.yaml 失败: %s -> %s", meta_path, e)
+
+    # 版本目录固定为 {download}[/sub_dir]/{softwareId}/{version}
+    version = str(meta.get("version", "") or "").strip() or os.path.basename(normalized)
+    try:
+        app_state_store.update_status(
+            service_name=service_name,
+            version=version,
+            field="download_status",
+            status=app_state_store.STATUS_DOWNLOADED,
+            software_id=software_id,
+            application_id=application_id or app_id,
+            app_type=app_type,
+            app_name=service_name,
+            file_name=software_id or identity,
+            detail="download success",
+            source="write_app_id",
+        )
+    except Exception as e:
+        logging.warning("[下载] 写入 Agent 应用状态表失败: %s -> %s", version_dir, e)
+
+    return os.path.isfile(meta_path)
 
 
 def _normalize_extracted_dir(extract_dir: str) -> Optional[str]:
@@ -419,10 +506,21 @@ def _validate_and_extract_params(parameters: Dict[str, Any]) -> tuple:
         return _fail("配置缺失: server.download", "ConfigMissing",
                      "config.yaml 中未配置 server.download")
 
-    custom_file_name = str(parameters.get('file_name', '') or '').strip()
-    if not custom_file_name:
-        logging.error("[任务管理] 下载任务参数缺失: file_name")
-        return _fail("参数缺失: file_name", "ParameterMissing", "file_name 参数缺失")
+    # 应用身份取平台应用ID；版本目录身份取 softwareId。
+    # 老调用方仍可用 app_id（当时等于 softwareId）作为兜底。
+    service_name = str(parameters.get('service_name') or parameters.get('application_id')
+                       or '').strip()
+    software_id = str(parameters.get('softwareId') or parameters.get('software_id')
+                      or '').strip()
+    if not software_id:
+        software_id = str(parameters.get('file_name') or parameters.get('app_id') or '').strip()
+    if not service_name:
+        service_name = software_id
+    if not service_name or not software_id:
+        logging.error("[任务管理] 下载任务参数缺失: service_name/softwareId")
+        return _fail("参数缺失: service_name/softwareId", "ParameterMissing",
+                     "service_name 与 softwareId 均不能为空")
+    custom_file_name = software_id
 
     file_suffix = parameters.get('file_suffix', '')
     if not file_suffix:
@@ -440,11 +538,20 @@ def _validate_and_extract_params(parameters: Dict[str, Any]) -> tuple:
         'task_id': task_id,
         'download_url': download_url,
         'save_path': save_path,
+        'service_name': service_name,
         'file_name': custom_file_name,
+        'software_id': custom_file_name,
         'file_suffix': file_suffix,
         'version': version,
-        # 平台下发的应用记录 ID（写入包内 config/app.yaml，键名 appId）
-        'app_id': str(parameters.get('app_id', '') or '').strip(),
+        # 平台应用主表ID（写入包内 config/app.yaml，键名 appId/applicationId）
+        'app_id': service_name,
+        'application_id': service_name,
+        # 平台应用元数据：下载后生成/覆盖 config/app.yaml
+        'app_type': parameters.get('app_type') or '',
+        'app_name': parameters.get('app_name') or '',
+        'app_desc': parameters.get('app_desc') or '',
+        'process_names': parameters.get('process_names') or [],
+        'suffix': parameters.get('suffix') or file_suffix,
     }
 
     return None, params
@@ -480,6 +587,7 @@ def _prepare_download_environment(
         save_path: str,
         file_name: str,
         version: str,
+        sub_dir: str = "",
 ) -> tuple:
     """
     准备下载目录结构：找 file_name 目录（不存在则创建）、找版本号目录（不存在则创建）。
@@ -520,8 +628,8 @@ def _prepare_download_environment(
             "", ""
         )
 
-    # 创建 save_path/file_name 子文件夹（不存在则创建）
-    save_dir = os.path.join(save_path, file_name)
+    # 普通应用无子目录；显控台/插件保留 displayConsole/plugin 层级
+    save_dir = os.path.join(save_path, sub_dir, file_name) if sub_dir else os.path.join(save_path, file_name)
     os.makedirs(save_dir, exist_ok=True)
 
     # 版本号目录：不存在则创建
@@ -999,6 +1107,7 @@ def download_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300
     file_name = params['file_name']
     file_suffix = params['file_suffix']
     version = params.get('version', '')
+    sub_dir = str(parameters.get('sub_dir', '') or '').strip()
 
     # ── 2. 版本号：仅从参数取（下载前 runtime/config.yaml 尚不存在）──
     if not version:
@@ -1008,9 +1117,9 @@ def download_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300
                                       error_type="VersionMissing",
                                       error_message="下载前无法读取 runtime/config.yaml，version 必须由参数显式传入")
 
-    # ── 3. 准备下载环境（目录、版本检查）──
+    # ── 3. 准备下载环境：{download}/{应用ID}/{softwareId}/ ──
     error, save_dir, version_dir = _prepare_download_environment(
-        task_id, save_path, file_name, version
+        task_id, save_path, params['service_name'], params['software_id'], sub_dir
     )
     if error:
         # 合并服务数据到返回结果
@@ -1048,7 +1157,8 @@ def download_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300
         file_suffix = '.' + file_suffix
     file_name_with_suffix = file_name + file_suffix
 
-    staging_dir = os.path.join(save_path, ".staging", f"{file_name}-{int(time.time())}")
+    staging_prefix = f"{sub_dir}-" if sub_dir else ""
+    staging_dir = os.path.join(save_path, ".staging", f"{staging_prefix}{file_name}-{int(time.time())}")
     try:
         os.makedirs(staging_dir, exist_ok=True)
     except Exception as e:
@@ -1105,19 +1215,21 @@ def download_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300
     #       若此处按 app.yaml 改名，会导致「下载落地 nacos/，
     #       安装却找 nacos-xkt/」这类定位失败。
     # app.yaml 与参数不一致时仅告警，便于发现上传时的录入错误。
-    if meta_name and meta_name != file_name:
+    platform_app_name = str(params.get('app_name') or file_name).strip()
+    if meta_name and platform_app_name and meta_name != platform_app_name:
         logging.warning("[任务管理] app.yaml 应用名(%s) 与平台应用名(%s) 不一致，"
-                        "以平台为准归位", meta_name, file_name)
+                        "以平台为准归位", meta_name, platform_app_name)
     if meta_version and meta_version != version:
         logging.warning("[任务管理] app.yaml 版本号(%s) 与平台版本号(%s) 不一致，"
                         "以平台为准归位", meta_version, version)
-    final_name = file_name
-    final_version = version
+    # 新模型：第一层是平台应用ID，第二层（目录名）是软件仓库 softwareId。
+    final_name = str(params.get('service_name') or params.get('app_id') or file_name).strip() or file_name
+    final_version = str(params.get('software_id') or file_name).strip() or file_name
 
-    # ── 8. 归位到 {download}/{name}/{version}/ ──
+    # ── 8. 归位到 {download}/{应用ID}/{softwareId}/ ──
     try:
         final_version_dir = reorganize_to_standard_layout(
-            extract_dir, save_path, final_name, final_version
+            extract_dir, save_path, final_name, final_version, sub_dir
         )
     except Exception as e:
         logging.error("[任务管理] 归位失败: %s", e, exc_info=True)
@@ -1136,11 +1248,21 @@ def download_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300
     # ★注意：这里先不能清理 staging —— 压缩包还在里面，等改名删除之后再清
 
     # ── 9. 下载成功：把平台下发的应用记录 ID 写入包内 config/app.yaml（键名 appId）──
-    write_app_id(final_version_dir, params.get("app_id"))
+    write_app_id(final_version_dir, params.get("app_id"),
+                 application_id=params.get("application_id") or params.get("catalog_application_id"),
+                 app_type=params.get("app_type"),
+                 app_name=params.get("app_name") or file_name,
+                 app_version=version,
+                 app_desc=params.get("app_desc"),
+                 process_names=params.get("process_names"),
+                 suffix=params.get("suffix") or meta_suffix,
+                 service_name=params.get("service_name"),
+                 software_id=params.get("software_id"))
 
     # ── 10. 压缩包按 {应用名}.{后缀} 改名，然后删除（解压完成不留包）──
     archive_suffix = meta_suffix or detected_kind
-    named_archive = _keep_archive_as_named(target_file_path, final_version_dir, final_name, archive_suffix)
+    named_archive = _keep_archive_as_named(target_file_path, final_version_dir,
+                                           params.get("software_id") or final_name, archive_suffix)
     if named_archive:
         result['data']["archive_name"] = os.path.basename(named_archive)
         result['data']["archive_suffix"] = archive_suffix

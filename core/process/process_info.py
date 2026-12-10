@@ -239,6 +239,23 @@ def _resolve_version(service_name: str, sub_dir: str = "") -> str:
     返回:
         版本号字符串（可能为空）
     """
+    # ★新模型优先：Agent 本地状态表里的已安装/运行中版本才是权威展示版本。
+    # 缓存目录名是 softwareId，不能再把 1401/1402 当版本号返回。
+    try:
+        from core import app_state_store
+        current = app_state_store.find_current_version(service_name)
+        if current:
+            display_version = str(current.get("version") or "").strip()
+            sid = str(current.get("software_id") or "").strip()
+            component_dir = _resolve_component_dir(service_name, sub_dir)
+            if display_version and component_dir:
+                if sid and os.path.isdir(os.path.join(component_dir, sid)):
+                    return display_version
+                if os.path.isdir(os.path.join(component_dir, display_version)):
+                    return display_version
+    except Exception as e:
+        logging.debug("[版本巡检] 读取本地状态版本失败: %s -> %s", service_name, e)
+
     root = _APPS_BASE
     if sub_dir:
         root = os.path.join(root, sub_dir)
@@ -264,60 +281,120 @@ def _resolve_version(service_name: str, sub_dir: str = "") -> str:
         if version and component_dir and os.path.isdir(os.path.join(component_dir, version)):
             return version
 
-    # 回退 2：缓存区最新版本目录（只有缓存区的部署）
-    return _latest_cache_version(service_name, sub_dir)
+    # 回退 2：新模型目录名是 softwareId，必须读 app.yaml 的展示版本
+    newest_dir = _latest_cache_version(service_name, sub_dir)
+    if not newest_dir:
+        return ""
+    component_dir = _resolve_component_dir(service_name, sub_dir)
+    if not component_dir:
+        return newest_dir
+    meta_path = os.path.join(component_dir, newest_dir, "config", "app.yaml")
+    try:
+        import yaml
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = yaml.safe_load(f) or {}
+        if isinstance(meta, dict):
+            display_version = str(meta.get("version", "") or "").strip()
+            if display_version:
+                return display_version
+    except Exception as e:
+        logging.debug("[版本巡检] 读取 app.yaml 展示版本失败: %s -> %s", meta_path, e)
+    return newest_dir
 
 
-def _read_proc_name(service_name: str, version: str, sub_dir: str = "") -> str:
+def _version_dir_for_display_version(service_name: str, version: str, sub_dir: str = "") -> str:
+    """仅用于从应用元数据目录读取 app.yaml；不用于限制进程安装位置。"""
+    name = str(service_name or "").strip()
+    ver = str(version or "").strip()
+    if not name or not ver:
+        return ""
+    try:
+        from core import app_state_store
+        sid = app_state_store.find_software_id_by_version(name, ver)
+        if sid:
+            candidate = os.path.join(_cache_root(sub_dir), name, sid)
+            if os.path.isdir(candidate):
+                return candidate
+    except Exception as e:
+        logging.debug("[进程巡检] 反查 app.yaml 目录失败: %s -> %s", name, e)
+    return ""
+
+
+def _read_proc_names(service_name: str, version: str, sub_dir: str = "") -> List[str]:
     """
-    读版本目录 config/app.yaml 的 name 字段作为进程名（信任脚本模式下唯一的匹配依据）。
+    读版本目录 config/app.yaml 的进程名列表。
 
-    app.yaml 是应用包自带元数据，跟随版本走；没有 name 字段时回退用服务名
-    （目录名）匹配——兜底行为，正常包都应声明 name。
-
-    参数:
-        service_name: 服务名（运行区/下载区目录名）
-        version:      版本号
-        sub_dir:      应用类别层
-
-    返回:
-        进程名
+    优先 processes 列表（下载时由平台“进程名称”表单生成），
+    兼容老的 name 单字段；都没有时回退用服务名（目录名）匹配。
     """
-    # 组件目录可能带版本后缀（t8proc.YYJCRJ.XNJ.1.0.1），先解析出真实目录再拼版本路径
     component_dir = _resolve_component_dir(service_name, sub_dir)
     if not component_dir:
         component_dir = os.path.join(_cache_root(sub_dir), service_name)
-    yaml_path = os.path.join(component_dir, version, "config", "app.yaml")
+    # 新模型：version 是展示版本，目录是 softwareId，先反查目录。
+    version_dir = _version_dir_for_display_version(service_name, version, sub_dir)
+    if version_dir:
+        yaml_path = os.path.join(version_dir, "config", "app.yaml")
+    else:
+        yaml_path = os.path.join(component_dir, version, "config", "app.yaml")
     if os.path.isfile(yaml_path):
         try:
             import yaml
             with open(yaml_path, "r", encoding="utf-8") as f:
                 meta = yaml.safe_load(f) or {}
-            name = str(meta.get("name", "") or "").strip()
-            if name:
-                return name
-            logging.warning("[name巡检] app.yaml 缺少 name 字段，回退用服务名匹配: %s", yaml_path)
+            if isinstance(meta, dict):
+                raw = meta.get("processes")
+                names = []
+                if isinstance(raw, (list, tuple)):
+                    for item in raw:
+                        name = str(item or "").strip()
+                        if name and name not in names:
+                            names.append(name)
+                elif isinstance(raw, str):
+                    for name in re.split(r"[,，\s]+", raw):
+                        name = name.strip()
+                        if name and name not in names:
+                            names.append(name)
+                if names:
+                    return names
+                name = str(meta.get("name", "") or "").strip()
+                if name:
+                    return [name]
+            logging.warning("[name巡检] app.yaml 缺少进程名，回退用服务名匹配: %s", yaml_path)
         except Exception as e:
             logging.warning("[name巡检] 读 app.yaml 失败: %s -> %s", yaml_path, e)
     else:
         logging.warning("[name巡检] app.yaml 不存在，回退用服务名匹配: %s", yaml_path)
-    return service_name
+    return [service_name]
 
 
-def _match_processes_by_name(proc_name: str) -> List[int]:
+def _read_proc_name(service_name: str, version: str, sub_dir: str = "") -> str:
+    """兼容旧调用：返回第一个进程名。"""
+    names = _read_proc_names(service_name, version, sub_dir)
+    return names[0] if names else ""
+
+
+def _match_processes_by_name(proc_name) -> List[int]:
     """
     按进程名精准匹配节点上的进程（可匹配多个——一个应用多进程是正常形态）。
 
     参数:
-        proc_name: app.yaml 声明的进程名
+        proc_name: app.yaml 声明的进程名，支持字符串或字符串列表
 
     返回:
         匹配到的 PID 列表（可能为空）
     """
+    if isinstance(proc_name, (list, tuple, set)):
+        targets = {str(name or "").strip() for name in proc_name if str(name or "").strip()}
+    else:
+        target = str(proc_name or "").strip()
+        targets = {target} if target else set()
+    if not targets:
+        return []
+
     matched: List[int] = []
     for proc in psutil.process_iter(["pid", "name"]):
         try:
-            if proc.info["name"] == proc_name:
+            if str(proc.info.get("name") or "").strip() in targets:
                 matched.append(proc.info["pid"])
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
@@ -371,7 +448,8 @@ def _build_process_entry(pid: int, service_name: str, version: str,
 
 
 def _sync_state_pids(
-        service_name: str, sub_dir: str, version: str, pids: List[int]
+        service_name: str, sub_dir: str, version: str, pids: List[int],
+        proc_names: Optional[List[str]] = None
 ) -> None:
     """
     把巡检匹配到的 pid 回写进 state/config.yaml。
@@ -391,7 +469,8 @@ def _sync_state_pids(
             return
         state.update({
             "pids": new,
-            "processes": [str(p) for p in new],
+            # processes 必须保留进程名，不能写 PID（PID 只能放 pids）。
+            "processes": [str(name) for name in (proc_names or [])],
             "name": service_name,
             "runtime": runtime,
             "version": version or state.get("version", ""),
@@ -444,10 +523,13 @@ def _collect_service_processes(
         version = _resolve_version(entry, sub_dir)
         if not version:
             return (entry, processes)
-        proc_name = _read_proc_name(entry, version, sub_dir)
-        matched = _match_processes_by_name(proc_name)
-        # ★2026-11-09（第九轮 D4）：把匹配结果回写 state，供停止/卸载按 pid 清理
-        _sync_state_pids(entry, sub_dir, version, matched)
+        proc_names = _read_proc_names(entry, version, sub_dir)
+        proc_name = proc_names[0] if proc_names else service_name
+        # 应用可安装在节点任意位置：只按 app.yaml 声明的进程名全机匹配，
+        # 不按 download/apps 目录、工作目录或 jar 路径限定。
+        matched = _match_processes_by_name(proc_names)
+        # 普通应用和显控台都不再写运行区 state；受控 PID 只来自安装回执 pid_file。
+        # 全机按进程名匹配只用于展示，绝不用于停止/升级。
         seen: set = set()
         for pid in matched:
             processes.append(_build_process_entry(pid, entry, version, timestamp))
@@ -723,11 +805,10 @@ def _collect_service_with_agg(service_dir: str, entry: str, timestamp: int,
     if not version:
         return [], None
 
-    proc_name = _read_proc_name(entry, version, sub_dir)
-    matched = _match_processes_by_name(proc_name)
-    # ★2026-11-09（第九轮 D4）：同 _collect_service_processes，回写 state 供停止/卸载使用
-    _sync_state_pids(entry, sub_dir, version, matched)
-
+    proc_names = _read_proc_names(entry, version, sub_dir)
+    proc_name = proc_names[0] if proc_names else ""
+    matched = _match_processes_by_name(proc_names)
+    # 普通应用和显控台都只按进程名展示，受控 PID 只来自安装回执的 pid_file。
     processes: List[Dict[str, Any]] = []
     seen: set = set()
     for pid in matched:

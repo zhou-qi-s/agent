@@ -11,21 +11,21 @@ import subprocess
 import traceback
 from typing import Any, Dict, List, Optional
 
+from core import app_state_store
+from core.task_utils.install_script import (
+    InstallScriptError,
+    prepare_script_execution,
+    write_process_names,
+)
 from utils.config_loader import load_config
 from utils.app_path import (
     find_cache_version_dir,
-    find_apps_component_dir,
+    is_process_alive,
     list_cache_versions,
-    get_pid_file,
-    get_state_dir,
-    read_pids_from_file,
     read_pid,
-    read_state,
-    resolve_bin_dir,
-    build_script_env,
-    write_state,
     wait_process_alive,
     get_process_names,
+    normalize_pid_list,
 )
 
 # ── 全局配置 ──
@@ -40,6 +40,18 @@ START_CONFIRM_WAIT = 60
 # =============================================================================
 # 结果构建
 # =============================================================================
+
+def read_pid_file(pid_file: str) -> str:
+    """读取版本目录内的 pid 文件。"""
+    try:
+        if not pid_file or not os.path.isfile(pid_file):
+            return ""
+        with open(pid_file, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        logging.warning("[start_task] 读取 pid 文件失败: %s -> %s", pid_file, e)
+        return ""
+
 
 def _build_result(
     task_id: str,
@@ -69,23 +81,14 @@ def _build_result(
     }
 
 
-def _resolve_paths(service_name: str, version: str) -> tuple:
+def _resolve_paths(service_name: str, version: str, sub_dir: str = "") -> tuple:
     """
     根据 service_name + version 解析启动所需的路径。
 
-    定位规则（缓存区 / 运行区分离后）：
-        1. 校验缓存区中存在该版本      {server.download}/{service_name}/{version}/
-           —— 不存在则拒绝启动（说明还没下载或版本不对）
-        2. 在运行区定位组件目录        {server.apps}/{service_name}/
-           —— 由 install 阶段建立软链接结构，
-              bin/ 经 current/bin 指向缓存区，脚本从运行区执行
-        3. 有安装回执（manifest）时优先用回执记录的实际安装位置找 bin/
-           —— 应用可能被 install.sh 装到运行区以外（甲方要求的自定义位置）
+    运行区概念已去掉：启动脚本直接从缓存版本目录的 bin/ 执行。
 
     返回:
         (error, component_dir, version, bin_dir)
-        - 出错: (error_result, "", "", "")
-        - 正常: (None, 运行区组件目录, version, bin 目录)
     """
     if not _DOWNLOAD_BASE:
         return (
@@ -98,9 +101,9 @@ def _resolve_paths(service_name: str, version: str) -> tuple:
         )
 
     # ── 1. 校验缓存区版本目录存在 ──
-    cache_version_dir = find_cache_version_dir(service_name, version)
+    cache_version_dir = find_cache_version_dir(service_name, version, sub_dir)
     if not cache_version_dir:
-        available = list_cache_versions(service_name)
+        available = list_cache_versions(service_name, sub_dir)
         expected = os.path.join(_DOWNLOAD_BASE, service_name, version)
         return (
             _build_result(
@@ -114,35 +117,19 @@ def _resolve_paths(service_name: str, version: str) -> tuple:
             "", "", "",
         )
 
-    # ── 2. 在运行区定位组件目录 ──
-    if not _APPS_BASE:
+    # 运行区概念已去掉：脚本就在缓存版本目录内
+    component_dir = cache_version_dir
+    bin_dir = os.path.join(component_dir, "bin")
+    if not os.path.isdir(bin_dir):
         return (
             _build_result(
-                "", False, "config.yaml 中未配置 server.apps 运行区路径",
-                error_type="ConfigMissing",
-                error_message="server.apps 未配置，无法定位运行区组件",
+                "", False, f"版本目录中不存在 bin 目录: {bin_dir}",
+                data={"service_name": service_name, "version": version, "bin_dir": bin_dir},
+                error_type="BinDirNotFound",
+                error_message=f"bin 目录不存在: {bin_dir}",
             ),
             "", "", "",
         )
-
-    component_dir = find_apps_component_dir(service_name)
-    if not component_dir:
-        expected_apps = os.path.join(_APPS_BASE, service_name)
-        return (
-            _build_result(
-                "", False, f"运行区组件不存在: {expected_apps}，请先执行安装",
-                data={"service_name": service_name, "version": version,
-                      "apps_dir": _APPS_BASE, "expected": expected_apps},
-                error_type="AppsComponentNotFound",
-                error_message=f"运行区未找到组件 {service_name}，请先执行安装任务",
-            ),
-            "", "", "",
-        )
-
-    # bin 目录：优先按安装回执的实际安装位置（{install_path}/bin），
-    # 没有回执或位置不存在时回落 {apps}/{service_name}/bin（指向 current/bin 的软链接）。
-    fallback_bin = os.path.join(component_dir, "bin")
-    bin_dir = resolve_bin_dir(service_name, fallback_bin)
 
     return None, component_dir, version, bin_dir
 
@@ -221,13 +208,13 @@ def _validate_script(script: str) -> List[str]:
         return _validate_linux_script(script)
 
 
-def _read_script(bin_dir: str) -> tuple:
+def _read_script(bin_dir: str, script_path: str = "") -> tuple:
     """
-    从 bin/ 目录读取 start.sh（或 start.bat），返回 (script_content, script_path)。
-    文件不存在时返回 ("", "")。
+    从 bin/ 目录读取启动脚本，返回 (script_content, script_path)。
+    传 script_path 时读取页面覆盖后的脚本；文件不存在时返回 ("", "")。
     """
     ext = ".bat" if os.name == "nt" else ".sh"
-    script_path = os.path.join(bin_dir, f"start{ext}")
+    script_path = script_path or os.path.join(bin_dir, f"start{ext}")
 
     if not os.path.isfile(script_path):
         return "", ""
@@ -352,36 +339,16 @@ def _get_listening_ports(pid: int):
 # =============================================================================
 
 def _guess_sole_installed_app():
-    """运行区只有一个已安装应用时，用它兜底。
-
-    平台侧 startTask 依赖软件仓库返回的应用名/版本；仓库不可用时下发的是空参数，
-    表现为点“启动”必然失败。这里在参数缺失且该节点只装了一个应用时按目录兜底，
-    避免按钮完全不可用；装了多个应用时不猜，仍按“参数缺失”报错。
-    """
+    """兼容旧调用：仅当数据库里只有一个当前安装版本时用它兜底。"""
     try:
-        if not _APPS_BASE or not os.path.isdir(_APPS_BASE):
+        rows = app_state_store.list_current_status()
+        installed = [r for r in rows if int(r.get("current_installed") or 0) == 1]
+        if len(installed) != 1:
             return None
-        skip = {"node", "plugin", "displayConsole", "download", "apps", "tools"}
-        names = []
-        for name in os.listdir(_APPS_BASE):
-            path = os.path.join(_APPS_BASE, name)
-            if name in skip or not os.path.isdir(path):
-                continue
-            if os.path.isdir(os.path.join(path, "bin")) or os.path.isdir(os.path.join(path, "current")):
-                names.append(name)
-        if len(names) != 1:
-            return None
-        name = names[0]
-        version = ""
-        current = os.path.join(_APPS_BASE, name, "current")
-        if os.path.exists(current):
-            version = os.path.basename(os.path.realpath(current))
-        if not version:
-            versions = list_cache_versions(name) or []
-            version = versions[0] if versions else ""
-        if not version:
-            return None
-        return name, version
+        row = installed[0]
+        name = str(row.get("service_name") or "").strip()
+        version = str(row.get("version") or "").strip()
+        return (name, version) if name and version else None
     except Exception:
         return None
 
@@ -411,15 +378,16 @@ def start_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -
     task_id = str(parameters.get("task_id", "") or "").strip()
     service_name = str(parameters.get("service_name", "") or "").strip()
     version = str(parameters.get("version", "") or "").strip()
+    sub_dir = str(parameters.get("sub_dir", "") or "").strip()
 
-    # 平台未携带应用信息（软件仓库不可用时 startTask 参数为空）→ 运行区唯一应用兜底
+    # 平台未携带应用信息时，按数据库唯一当前安装版本兜底（不看运行区目录）。
     if not service_name or not version:
         guessed = _guess_sole_installed_app()
         if guessed:
             service_name = service_name or guessed[0]
             version = version or guessed[1]
             logging.warning(
-                "[start_task] 任务未携带 service_name/version，按运行区唯一应用兜底: %s %s",
+                "[start_task] 任务未携带 service_name/version，按数据库唯一当前安装版本兜底: %s %s",
                 service_name, version)
 
     # ── 参数校验 ──
@@ -434,8 +402,27 @@ def start_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -
                              error_type="ParameterMissing",
                              error_message="version 参数缺失，启动需明确指定版本")
 
-    # ── 路径解析 ──
-    error, component_dir, version, bin_dir = _resolve_paths(service_name, version)
+    # ── 路径解析：普通应用只按数据库当前安装记录 + 缓存版本目录 ──
+    current = app_state_store.get_current_installed(service_name)
+    if not current:
+        return _build_result(
+            task_id, False, f"本地状态表中没有应用 {service_name} 的当前安装记录",
+            data={"service_name": service_name, "version": version},
+            error_type="CurrentInstalledNotFound",
+            error_message="请先执行下载并安装",
+        )
+    current_version = str(current.get("version") or "").strip()
+    if version and current_version and version != current_version:
+        return _build_result(
+            task_id, False,
+            f"版本 {version} 不是当前安装版本 {current_version}，请先安装该版本",
+            data={"service_name": service_name, "version": version,
+                  "current_version": current_version},
+            error_type="NotCurrentInstalled",
+            error_message="只能启动数据库中 current_installed=1 的版本",
+        )
+    version = current_version
+    error, component_dir, version, bin_dir = _resolve_paths(service_name, version, sub_dir)
     if error:
         error["task_id"] = task_id
         error["data"] = {
@@ -444,14 +431,81 @@ def start_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -
         }
         return error
 
+    # 安装回执中的实际路径优先；没有回执时回落缓存版本目录。
+    install_path = str(current.get("install_path") or "").strip() or component_dir
+    if os.path.isfile(str(current.get("start_script") or "")):
+        override_path = str(current.get("start_script"))
+    else:
+        override_path = ""
+    pid_file = str(current.get("pid_file") or "").strip() or os.path.join(component_dir, "config", "pid")
+
     logging.info("[start_task] 组件目录: %s, 版本: %s, bin目录: %s", component_dir, version, bin_dir)
 
-    # ── 从 bin/ 读取启动脚本 ──
-    script_content, script_path = _read_script(bin_dir)
-    if not script_content:
+    # ── 页面编辑后的进程名先写回版本目录 config/app.yaml ──
+    # 巡检是按 app.yaml 的 processes 全机匹配进程的，所以必须在启动前落地；
+    # 没下发进程名时保持原配置不动（老调用方不受影响）。
+    if parameters.get("process_names") and not override_path:
+        try:
+            names = write_process_names(component_dir, parameters.get("process_names"))
+            logging.info("[start_task] 进程名已写回 app.yaml: %s", names)
+        except InstallScriptError as e:
+            return _build_result(
+                task_id, False, f"进程名称参数不合法: {e}",
+                data={"service_name": service_name, "version": version},
+                error_type="InvalidProcessName", error_message=str(e),
+            )
+
+    # ── 幂等：pid 文件里的进程还活着就直接返回成功，避免重复启动导致端口占用 ──
+    alive_pids = [pid for pid in normalize_pid_list(read_pid_file(pid_file)) if is_process_alive(pid)]
+    if alive_pids:
+        logging.info("[start_task] 应用已在运行，跳过重复启动: pids=%s", alive_pids)
+        try:
+            app_state_store.mark_running(service_name, version)
+        except Exception as e:
+            logging.warning("[start_task] 写入 Agent 应用状态表失败: %s", e)
         return _build_result(
-            task_id, False, f"启动脚本不存在: {bin_dir}/start.{'bat' if os.name == 'nt' else 'sh'}",
-            data={"service_name": service_name, "version": version, "bin_dir": bin_dir},
+            task_id, True, "应用已在运行",
+            data={
+                "status": "started",
+                "already_running": True,
+                "service_name": service_name,
+                "version": version,
+                "component_dir": component_dir,
+                "pids": alive_pids,
+                "processes": get_process_names(alive_pids),
+                "runtime": True,
+            },
+        )
+
+    # ── 页面编辑后的脚本放入单次执行工作区，不修改缓存包原脚本 ──
+    # 数据库回执里有实际 start.sh 时优先用它；页面显式编辑脚本才覆盖本次执行。
+    receipt_start_script = override_path
+    try:
+        workspace = prepare_script_execution(
+            install_path,
+            parameters.get("install_scripts"),
+            parameters.get("execute_script") or "start.sh",
+        )
+        if parameters.get("install_scripts") or parameters.get("execute_script"):
+            override_path = workspace.script_path or receipt_start_script
+        else:
+            override_path = receipt_start_script
+    except InstallScriptError as e:
+        return _build_result(
+            task_id, False, f"启动脚本参数不合法: {e}",
+            data={"service_name": service_name, "version": version},
+            error_type="InvalidStartScript", error_message=str(e),
+        )
+
+    # ── 从安装回执或 bin/ 读取启动脚本 ──
+    script_content, script_path = _read_script(bin_dir, override_path or "")
+    if not script_content:
+        workspace.cleanup()
+        return _build_result(
+            task_id, False,
+            f"启动脚本不存在: {override_path or os.path.join(bin_dir, 'start.' + ('bat' if os.name == 'nt' else 'sh'))}",
+            data={"service_name": service_name, "version": version, "bin_dir": bin_dir,
+                  "install_path": install_path},
             error_type="ScriptNotFound",
             error_message=f"未找到启动脚本: {bin_dir}/start.*",
         )
@@ -467,45 +521,42 @@ def start_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -
             "[start_task] 启动脚本未符合推荐规则（不阻断）: %s", "; ".join(violations)
         )
 
-    # ── runtime / pid 路径 ──
-    # runtime 属运行态产物（日志等），落在运行区而非缓存区
-    runtime_dir = os.path.join(_APPS_BASE, service_name, "runtime")
-    # pid 文件放在 state/ 下，与状态文件统一管理：{apps}/{service_name}/state/pid
-    # 由包内 start.sh 负责写入（echo $! > .../state/pid）
-    pid_file = get_pid_file(service_name) or os.path.join(
-        _APPS_BASE, service_name, "state", "pid")
-
-    # 预先创建 runtime 与 state 目录（脚本可能只写文件不建目录）
+    # ── pid 路径 ──
+    state_dir = os.path.dirname(pid_file) or os.path.join(component_dir, "config")
     try:
-        os.makedirs(runtime_dir, exist_ok=True)
-        os.makedirs(os.path.dirname(pid_file), exist_ok=True)
-        logging.info("[start_task] 已确保 runtime/state 目录存在: %s | %s",
-                     runtime_dir, os.path.dirname(pid_file))
+        os.makedirs(state_dir, exist_ok=True)
     except Exception as e:
+        workspace.cleanup()
         return _build_result(
-            task_id, False, f"创建 runtime/state 目录失败: {e}",
+            task_id, False, f"创建 pid 状态目录失败: {e}",
             data={"service_name": service_name, "version": version,
-                  "runtime_dir": runtime_dir},
-            error_type="RuntimeDirCreateError",
+                  "state_dir": state_dir},
+            error_type="StateDirCreateError",
             error_message=str(e),
         )
 
     # ── 执行启动脚本 ──
-    # 环境变量告知脚本实际安装位置（INSTALL_PATH）与状态目录（AGENT_STATE_DIR，
-    # pid 统一写到 $AGENT_STATE_DIR/pid），应用装在运行区以外时也能正确启动。
-    script_env = build_script_env(service_name, version)
+    script_env = {
+        "APP_NAME": service_name,
+        "VERSION": version,
+        "INSTALL_PATH": install_path,
+        "AGENT_STATE_DIR": state_dir,
+    }
     base_data = {
         "service_name": service_name,
         "version": version,
         "component_dir": component_dir,
-        "bin_dir": bin_dir,
+        "bin_dir": os.path.dirname(script_path) or bin_dir,
         "script_path": script_path,
-        "runtime_dir": runtime_dir,
+        "state_dir": state_dir,
         "pid_file": pid_file,
-        "install_path": script_env.get("INSTALL_PATH", ""),
+        "install_path": install_path,
     }
     exec_timeout = min(timeout, 60)  # 脚本自身应在数秒内返回
-    exec_result = _execute_script(script_path, bin_dir, exec_timeout, env=script_env)
+    try:
+        exec_result = _execute_script(script_path, base_data["bin_dir"], exec_timeout, env=script_env)
+    finally:
+        workspace.cleanup()
     logging.info(
         "[start_task] 脚本执行完成, exit_code=%s, stdout=%s, stderr=%s",
         exec_result["exit_code"], exec_result.get("stdout", ""), exec_result.get("stderr", ""),
@@ -524,37 +575,47 @@ def start_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -
             error_message=exec_result.get("stderr", "") or f"脚本退出码: {exec_result['exit_code']}",
         )
 
-    # ── 读取脚本写入的 PID（可选）──
-    # ★信任脚本模式：pid 文件不再是必要条件——脚本可以不写（前台常驻、systemd 托管等）。
-    # 写了就记录进 state（详情展示用），没写也不影响启动成功；
-    # 应用是否真的在跑由 app.yaml name 的进程巡检判定（process_info.py）。
-    pids = read_pids_from_file(service_name)
+    # ── 读取脚本写入的 PID ──
+    # 脚本没写 pid 时仍按信任脚本模式放行（前台常驻/systemd 托管等场景）；
+    # 写了 pid 就必须确认进程在 START_CONFIRM_WAIT 秒内仍存活，避免"启动成功但秒退"。
+    pid_value = read_pid_file(pid_file)
+    pids = normalize_pid_list(pid_value)
     if pids:
-        logging.info("[start_task] 脚本写入了 PID: %s", pids)
+        logging.info("[start_task] 脚本写入了 PID: %s，等待确认进程存活", pids)
+        if not wait_process_alive(service_name, pids, START_CONFIRM_WAIT):
+            processes = get_process_names(pids)
+            return _build_result(
+                task_id, False,
+                f"启动脚本已执行，但进程 {pids} 未保持存活",
+                data={
+                    **base_data,
+                    "status": "start_failed",
+                    "pids": pids,
+                    "processes": processes,
+                    "exit_code": exec_result["exit_code"],
+                    "stdout": exec_result.get("stdout", ""),
+                    "stderr": exec_result.get("stderr", ""),
+                    "hint": "请查看应用日志（APP_DIR/logs）确认启动失败原因",
+                },
+                error_type="ProcessNotAlive",
+                error_message="启动脚本返回成功，但进程在确认等待期间退出（可能是数据库连接失败或应用启动异常）",
+            )
     else:
-        logging.info("[start_task] 脚本未写 pid 文件（信任脚本模式，不做强制）")
+        logging.info("[start_task] 脚本未写 pid 文件（信任脚本模式，不做进程存活强制）")
 
-    # ── 写入运行状态：runtime=true（pids 可能为空，运行状态以进程巡检为准）──
+    # 运行状态只保存在 Agent 本地 SQLite。
     processes = get_process_names(pids) if pids else []
-    state = read_state(service_name)
-    state.update({
-        "pids": pids,
-        "processes": processes,
-        "name": service_name,
-        "runtime": True,
-        "version": version,
-    })
-    # 清理旧的单值字段，避免两份数据并存
-    state.pop("pid", None)
-
-    if not write_state(service_name, state):
-        logging.warning("[start_task] 写入状态文件失败，但不影响服务已启动的事实")
-    logging.info("[start_task] 运行状态已写入: pids=%s processes=%s", pids, processes)
+    logging.info("[start_task] 运行状态已更新: pids=%s processes=%s", pids, processes)
 
     # ── 探测监听端口（仅用于上报展示，不再写文件）──
     listen_ports = _get_listening_ports(pids[0]) if pids else []
     if listen_ports:
         logging.info("[start_task] 监听端口: %s", listen_ports)
+
+    try:
+        app_state_store.mark_running(service_name, version)
+    except Exception as e:
+        logging.warning("[start_task] 写入 Agent 应用状态表失败: %s", e)
 
     return _build_result(task_id, True, "启动成功", data={
         **base_data,
@@ -563,7 +624,6 @@ def start_task(parameters: Dict[str, Any], retry: int = 0, timeout: int = 300) -
         "processes": processes,
         "listen_ports": listen_ports,
         "runtime": True,
-        "state": state,
         "exit_code": exec_result["exit_code"],
         "stdout": exec_result.get("stdout", ""),
     })

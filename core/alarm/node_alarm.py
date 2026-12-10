@@ -274,6 +274,8 @@ def check_and_report_node_alarms() -> Optional[list]:
             report_alarm(
                 alarm_type=NODE_ALARM_TYPE,
                 service_name=f"node:{ip}",
+                ip=ip,
+                alarm_dimension="node",
                 alarm_name=f"节点 {ip} CPU告警",
                 content=f"节点 {ip} CPU 使用 {cpu_val}%，超过阈值 {cpu_threshold}%",
             )
@@ -288,6 +290,8 @@ def check_and_report_node_alarms() -> Optional[list]:
             report_alarm(
                 alarm_type=NODE_ALARM_TYPE,
                 service_name=f"node:{ip}",
+                ip=ip,
+                alarm_dimension="node",
                 alarm_name=f"节点 {ip} 内存告警",
                 content=f"节点 {ip} 内存使用 {mem_val:.1f}MB，超过阈值 {memory_threshold:.1f}MB",
             )
@@ -302,6 +306,8 @@ def check_and_report_node_alarms() -> Optional[list]:
             report_alarm(
                 alarm_type=NODE_ALARM_TYPE,
                 service_name=f"node:{ip}",
+                ip=ip,
+                alarm_dimension="node",
                 alarm_name=f"节点 {ip} IO告警",
                 content=f"节点 {ip} IO 使用 {io_val:.1f}MB，超过阈值 {io_threshold:.1f}MB",
             )
