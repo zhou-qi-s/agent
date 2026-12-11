@@ -55,12 +55,16 @@ jobs:
           file "$BIN"
 
           # 整个 dist 里所有 ELF 需要的最高 glibc 符号 = 目标节点必须 ≥ 这个版本
-          FLOOR=$(for f in $(find /tmp/vx -type f); do strings "$f" 2>/dev/null | grep -o 'GLIBC_2\.[0-9]*'; done | sort -V | tail -1)
-          echo "★ 产物需要的最高 glibc = ${FLOOR:-未读到}   （麒麟 V10 = 2.28）"
-          case "$FLOOR" in
-            GLIBC_2.1[0-9]|GLIBC_2.2[0-8]) echo "✓ 兼容麒麟 V10（2.28）" ;;
-            *) echo "::warning::产物要求 ${FLOOR}，可能高于麒麟 V10 的 2.28，请确认目标节点 glibc" ;;
-          esac
+          MAX_GLIBC_MINOR=$(find /tmp/vx -type f -print0 | while IFS= read -r -d '' f; do
+            readelf -Ws "$f" 2>/dev/null || true
+          done | grep -o 'GLIBC_2\.[0-9][0-9]*' | sed 's/GLIBC_2\.//' | sort -n | tail -1)
+          FLOOR="GLIBC_2.${MAX_GLIBC_MINOR:-0}"
+          echo "★ 产物需要的最高 glibc = ${FLOOR}   （麒麟 V10 = 2.28）"
+          if [ -n "$MAX_GLIBC_MINOR" ] && [ "$MAX_GLIBC_MINOR" -gt 28 ]; then
+            echo "::error::产物要求 ${FLOOR}，高于麒麟 V10 的 GLIBC_2.28，禁止上传"
+            exit 1
+          fi
+          echo "✓ 兼容麒麟 V10（2.28）"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
